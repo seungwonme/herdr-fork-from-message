@@ -16,7 +16,7 @@ from agent_contracts import (
 )
 
 REFERENCE = "019fe92d-2396-7f40-8dfe-bdb1ae3d4e27"
-NEW_AGENTS = ("pi", "omo", "opencode", "copilot")
+NEW_AGENTS = ("pi", "omo", "opencode", "copilot", "cursor", "grok")
 XDG_KEYS = ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME")
 
 
@@ -39,6 +39,8 @@ class HarnessContractTests(unittest.TestCase):
             "omo": ("omo", "--fork", REFERENCE),
             "opencode": ("opencode", "mini", "--session", REFERENCE, "--fork"),
             "copilot": ("copilot", "--resume", REFERENCE),
+            "cursor": ("cursor", "--resume", REFERENCE),
+            "grok": ("grok", "--resume", REFERENCE, "--fork-session"),
         }
         for agent, argv in expected.items():
             with self.subTest(agent=agent):
@@ -84,6 +86,8 @@ class HarnessContractTests(unittest.TestCase):
             "omo": ["--model", "chosen", "--thinking", "high", "--session-dir", "/sessions", "--provider", "custom"],
             "opencode": ["--server", "http://127.0.0.1:4096", "--model", "chosen", "--agent", "build"],
             "copilot": ["--model", "chosen"],
+            "cursor": ["--model", "chosen"],
+            "grok": ["--model", "chosen", "--effort", "high", "--reasoning-effort", "low"],
         }
         for agent, expected in flags.items():
             with self.subTest(agent=agent):
@@ -111,6 +115,8 @@ class HarnessContractTests(unittest.TestCase):
             "omo": ("OMO_CODING_AGENT_DIR", "SENPI_CODING_AGENT_DIR", "PI_CODING_AGENT_DIR", "OMO_CODING_AGENT_SESSION_DIR"),
             "opencode": ("OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT"),
             "copilot": ("COPILOT_HOME",),
+            "cursor": ("CURSOR_CONFIG_DIR",),
+            "grok": ("GROK_HOME", "GROK_CONFIG_DIR"),
         }
         for agent, keys in roots.items():
             with self.subTest(agent=agent):

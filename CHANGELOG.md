@@ -5,6 +5,9 @@ project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Fork Grok 1.0.92 with `grok --resume ID --fork-session --session-id NEW`. Read-only and historical picker modes stay rejected.
+- Fork Cursor Agent 2026.11.22 by reading its session store, including the WAL, into a new session directory and resuming only that id. The source pane is not resumed and `/fork` is not sent. A changed or ambiguous source store discards the copy. Read-only and historical picker modes stay rejected.
+
 - Add `scripts/e2e.py`, a live E2E tester that forks Claude, Codex, OMP and the `claude-proxy`/`codex-proxy` wrappers on an isolated Herdr server and checks codeword recall, child/source identity and an unchanged source transcript. Not run by `check.sh` or CI.
 
 - Remove the retired harness launch and bridge support; keep OMP native fork, owner registration, and optional read-only controls.

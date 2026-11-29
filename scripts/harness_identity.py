@@ -8,7 +8,10 @@ import uuid
 
 from agent_contracts import AGENTS, ContractError
 
-ALIASES = {"cursor-agent": "cursor", "agent": "cursor", "antigravity-cli": "agy", "antigravity_cli": "agy"}
+ALIASES = {
+    "cursor-agent": "cursor", "agent": "cursor", "grok-build": "grok",
+    "antigravity-cli": "agy", "antigravity_cli": "agy",
+}
 
 
 def candidate_diagnostics(processes: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
@@ -59,6 +62,10 @@ def process_product(process: Mapping[str, Any]) -> str | None:
         name = Path(value).name
         if name in AGENTS:
             return name
+        # Grok's installer also links this binary as `agent` under ~/.grok.
+        # Cursor's `agent` name stays Cursor unless the path is that install.
+        if name == "agent" and ".grok" in Path(value).parts:
+            return "grok"
         if name in ALIASES:
             return ALIASES[name]
         if value.endswith(("/hermes_cli/main.py", "/hermes_cli/__main__.py")):

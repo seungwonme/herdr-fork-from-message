@@ -36,11 +36,18 @@ checkout is shared. Trusted runtime extensions and manually changed permissions
 remain outside this boundary. Provider calls use the agent's normal configuration
 after the user asks a question; the plugin has no telemetry or remote callbacks.
 
-Cursor, Antigravity and Hermes automatic forks fail before destination creation.
+Antigravity and Hermes automatic forks fail before destination creation.
 They are never implemented as same-ID resume, child prompt injection, direct
 transcript edits, or speculative storage import. Hermes environment/storage repair
 is outside this plugin. OpenCode/Copilot adapters require the invoking configuration
 roots to match their source; that equivalence is not proved by an owner descriptor.
+
+Cursor has no offline fork flag. The plugin reads the source store, including its
+WAL, and writes a new session directory. It does not open the source database, send
+`/fork`, or resume the source id. A symlink, an unexpected metadata shape, more
+than one matching store, or a source that changes during the read discards the
+copy. Grok uses `grok --resume ID --fork-session --session-id NEW` and does not
+copy session files.
 
 Copilot uses a private headless process and the native experimental `sessions.fork`
 RPC. It never resumes the source. Native Copilot does append a source fork-info
