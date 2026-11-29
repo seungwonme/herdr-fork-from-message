@@ -16,6 +16,7 @@ from typing import Any, Mapping, Sequence
 import uuid
 
 from agent_contracts import AGENTS, ENVIRONMENT_KEYS, PI_FAMILY, UNAVAILABLE, ContractError, fork_launch, safe_launch_flags
+from cursor_store import cursor_fork
 from harness_identity import ForegroundNotReady, candidate_diagnostics, entrypoint_argv, process_product, select_process, session_id, session_reference
 from native_sessions import NativeSessionError, copilot_fork
 from runtime_registry import PLUGIN_ID, RegistryError, process_start, read_record, state_root, write_record
@@ -188,7 +189,7 @@ class ForkWorkflow:
         launch = fork_launch(agent, reference, entrypoint_argv(process), environment, read_only=self.mode == "read-only",
                              bridge=ROOT / "scripts/runtime_bridge.ts", omp_overlay=ROOT / "scripts/read-only-omp.yml",
                              mcp_servers=mcp, runtime=owner)
-        expected_child_id = str(uuid.uuid4()) if agent == "claude" else None
+        expected_child_id = str(uuid.uuid4()) if agent in ("claude", "grok") else None
         launch_argv = (*launch.argv, "--session-id", expected_child_id) if expected_child_id else launch.argv
         if agent in ("pi", "omo"):
             launch_argv = (*launch_argv, "--extension", str(ROOT / "scripts/runtime_bridge.ts"))
@@ -211,6 +212,10 @@ class ForkWorkflow:
             raise ForkError("Source session switched before fork")
         if agent == "copilot":
             expected_child_id = copilot_fork(shutil.which("copilot") or "copilot", source_session_id, cwd=cwd, environment=environment)
+            launch_argv = (launch_argv[0], "--resume", expected_child_id, *launch_argv[3:])
+        elif agent == "cursor":
+            # Snapshot first. The child resumes only the new id, so the source pane is not opened.
+            expected_child_id = cursor_fork(source_session_id, cwd=cwd, environment=environment)
             launch_argv = (launch_argv[0], "--resume", expected_child_id, *launch_argv[3:])
         # A wrapper that registered `<launcher> --resume <id>` for restart recovery
         # (for example a proxy launcher) also starts the fork.
@@ -379,7 +384,7 @@ class ForkWorkflow:
                     try:
                         child_id = session_id(self._native_reference(pane, agent))
                     except (ForkError, ContractError):
-                        if agent == "claude" and expected_id and pane.get("agent_status") in ("idle", "done") and expected_id in process["argv"]:
+                        if agent in ("claude", "grok", "cursor") and expected_id and pane.get("agent_status") in ("idle", "done") and expected_id in process["argv"]:
                             return expected_id
                         if agent == "codex" and pane.get("agent_status") == "idle":
                             return None

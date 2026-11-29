@@ -18,7 +18,7 @@ The project intentionally has no third-party runtime or test dependencies.
 ## Making changes
 
 1. Add or update a focused unit test for behavior changes.
-2. Keep native agent forking intact; do not edit agent transcript/session files.
+2. Keep native agent forking intact. Do not modify an existing agent transcript or session file. Cursor's fork may create a new session directory from a read-only snapshot; it must not write the source store.
 3. Preserve clear failures and leave partially started destinations available.
 4. Run `./scripts/check.sh`.
 5. Review the diff for unrelated changes before opening a pull request.

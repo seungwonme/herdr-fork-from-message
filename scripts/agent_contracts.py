@@ -8,11 +8,10 @@ from typing import Any, Mapping, Sequence
 AGENTS = {
     "claude": "Claude Code", "codex": "Codex", "omp": "OMP",
     "pi": "Pi", "omo": "OmO", "opencode": "OpenCode", "cursor": "Cursor",
-    "copilot": "GitHub Copilot", "agy": "Antigravity", "hermes": "Hermes",
+    "grok": "Grok", "copilot": "GitHub Copilot", "agy": "Antigravity", "hermes": "Hermes",
 }
 PI_FAMILY = ("omp", "pi", "omo")
 UNAVAILABLE = {
-    "cursor": "its native /fork requires opening the active source as a writer first; source-preserving offline fork API unavailable",
     "agy": "its native /fork requires concurrent source resume; no documented offline fork API",
     "hermes": "native branch omits tool history, and native storage import can repair storage or discard metadata; no verified full-history fork API",
 }
@@ -37,6 +36,7 @@ VALUE_FLAGS = {
     "omo": ("--model", "--thinking", "--session-dir", "--provider"),
     "opencode": ("--server", "--model", "--agent"),
     "cursor": ("--model",),
+    "grok": ("--model", "--effort", "--reasoning-effort"),
     "agy": ("--model", "--effort", "--project", "--agent"),
     "copilot": ("--model",),
     # Verified in the installed hermes_cli/_parser.py top-level and chat parsers.
@@ -58,6 +58,7 @@ ENVIRONMENT_KEYS = {
     "omo": ("OMO_CODING_AGENT_DIR", "SENPI_CODING_AGENT_DIR", "PI_CODING_AGENT_DIR", "OMO_CODING_AGENT_SESSION_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"),
     "opencode": ("OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT"),
     "cursor": ("CURSOR_CONFIG_DIR",),
+    "grok": ("GROK_HOME", "GROK_CONFIG_DIR"),
     "copilot": ("COPILOT_HOME",),
     "agy": ("GEMINI_CLI_HOME",),
     "hermes": ("HERMES_HOME", "HERMES_PROFILE"),
@@ -147,7 +148,7 @@ def fork_launch(
     command = agent
     if agent in PI_FAMILY:
         native = ["--fork", reference]
-    elif agent == "claude":
+    elif agent in ("claude", "grok"):
         native = ["--resume", reference, "--fork-session"]
     elif agent == "codex":
         native = ["fork", reference]

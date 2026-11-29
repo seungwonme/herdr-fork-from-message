@@ -22,6 +22,10 @@ class IdentityTests(unittest.TestCase):
             (["bun", "/opt/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"], "pi"),
             (["python3.14", "/opt/hermes_cli/main.py"], "hermes"),
             (["cursor-agent", "--model", "test"], "cursor"),
+            (["agent", "--resume", "test"], "cursor"),
+            (["/Users/someone/.grok/bin/agent", "--resume", "test"], "grok"),
+            (["grok", "--resume", "test"], "grok"),
+            (["grok-build"], "grok"),
             (["opencode", "mini"], "opencode"),
             (["agy"], "agy"),
             (["copilot"], "copilot"),
@@ -63,6 +67,8 @@ class IdentityTests(unittest.TestCase):
             ("agy", "agy", "herdr:antigravity_cli", SID),
             ("opencode", "opencode", "herdr:opencode", "ses_test-123"),
             ("hermes", "hermes", "herdr:hermes", "cli-2026_123"),
+            ("grok", "grok", "herdr:grok", SID),
+            ("cursor", "cursor", "herdr:cursor", SID),
         ]:
             pane = {"agent_session": {"agent": agent, "source": source, "kind": "id", "value": value}}
             self.assertEqual(session_reference(pane, product), value)

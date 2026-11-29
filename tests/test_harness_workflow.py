@@ -16,7 +16,7 @@ class HarnessWorkflowTests(unittest.TestCase):
                                    {"HERDR_SOCKET_PATH": "/socket", "HERDR_PLUGIN_STATE_DIR": "/state"}, focus=False, **options)
 
     def test_unavailable_harnesses_never_resume_source_or_create_destination(self):
-        for agent in ("cursor", "agy", "hermes"):
+        for agent in ("agy", "hermes"):
             with self.subTest(agent=agent), tempfile.TemporaryDirectory() as cwd:
                 client = FakeClient(cwd, agent)
                 with self.assertRaisesRegex(module.ForkError, "Source was not resumed or changed"):
@@ -54,7 +54,7 @@ class HarnessWorkflowTests(unittest.TestCase):
                 self.assertFalse(any(call[:2] == ("agent", "start") for call in client.calls))
 
     def test_new_read_only_modes_fail_before_destination(self):
-        for agent in ("pi", "omo", "copilot", "opencode"):
+        for agent in ("pi", "omo", "copilot", "opencode", "cursor", "grok"):
             with self.subTest(agent=agent), tempfile.TemporaryDirectory() as cwd, patch.object(module, "read_record", return_value=dict(session_id=SOURCE, bridge_version=1)):
                 client = FakeClient(cwd, agent)
                 workflow = self.workflow(client, mode="read-only")
@@ -111,6 +111,35 @@ class HarnessWorkflowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as cwd, patch.object(module, "copilot_fork", return_value=CHILD):
             with self.assertRaisesRegex(module.ForkError, "Source identity changed.*Destination preserved"):
                 self.workflow(SwitchingClient(cwd, "copilot")).execute()
+
+    def test_grok_forks_with_explicit_new_session_id(self):
+        with tempfile.TemporaryDirectory() as cwd, patch.object(module.uuid, "uuid4", return_value=module.uuid.UUID(CHILD)):
+            client = FakeClient(cwd, "grok")
+            result = self.workflow(client).execute()
+        self.assertEqual(result.fork_session_id, CHILD)
+        self.assertEqual(client.child_argv[:4], ["grok", "--resume", SOURCE, "--fork-session"])
+        self.assertEqual(client.child_argv[client.child_argv.index("--session-id") + 1], CHILD)
+        self.assertFalse(any(call[:2] == ("agent", "send-keys") for call in client.calls))
+
+    def test_cursor_resumes_only_the_snapshot_id(self):
+        with tempfile.TemporaryDirectory() as cwd, patch.object(module, "cursor_fork", return_value=CHILD) as clone:
+            client = FakeClient(cwd, "cursor")
+            result = self.workflow(client).execute()
+        clone.assert_called_once()
+        self.assertEqual(clone.call_args.args[0], SOURCE)
+        self.assertEqual(result.fork_session_id, CHILD)
+        self.assertEqual(client.child_argv[:3], ["cursor", "--resume", CHILD])
+        self.assertNotIn(SOURCE, client.child_argv)
+        self.assertFalse(any(call[:2] == ("pane", "run") for call in client.calls))
+        self.assertFalse(any(call[:2] == ("agent", "send-keys") for call in client.calls))
+
+    def test_cursor_snapshot_failure_never_creates_or_resumes(self):
+        with tempfile.TemporaryDirectory() as cwd, patch.object(module, "cursor_fork", side_effect=NativeSessionError("missing store")):
+            client = FakeClient(cwd, "cursor")
+            with self.assertRaisesRegex(module.ForkError, "missing store"):
+                self.workflow(client).execute()
+        self.assertEqual(client.child_argv, [])
+        self.assertFalse(any(call[:2] == ("pane", "split") for call in client.calls))
 
     def test_working_source_is_not_forked(self):
         class WorkingClient(FakeClient):

@@ -4,8 +4,9 @@ Personal fork of [dmangla3/herdr-fork-from-message](https://github.com/dmangla3/
 One Herdr action opens an independent copy using the agent's native fork operation.
 When a plain Codex pane has no reported session ID, it opens the
 native conversation picker in the new panel instead. Choose the source there to fork.
-Claude Code, Codex, OMP, Pi and OMO have native launch paths. OpenCode and
-Copilot adapters require the prerequisites below. Cursor, Antigravity and Hermes
+Claude Code, Codex, Grok, OMP, Pi and OMO have native launch paths. Cursor
+gets a read-only store snapshot and resumes only the new id. OpenCode and
+Copilot adapters require the prerequisites below. Antigravity and Hermes
 are recognized but safely rejected, not silently resumed.
 
 The parent receives no keystrokes or automatic child replies. Native bookkeeping
@@ -19,18 +20,20 @@ Both panels share files; a conversation fork is **not a Git worktree**.
 | --- | --- | --- |
 | Claude Code 2.1.310 | Native | Trusted Herdr ID; explicit new UUID |
 | Codex 0.164.0 | Native | Trusted Herdr ID; child identity can remain pending until a new prompt |
+| Grok 1.0.92 | Native | `grok --resume ID --fork-session --session-id NEW`; trusted Herdr ID. Provider E2E unverified |
 | OMP 18.16.0 | Native launch contract | Fresh owner bridge; installed CLI flags checked, current provider E2E unverified |
 | Pi 1.3.0 | Verified native fixture | Owner bridge; distinct IDs, all fixture entries inherited, parent ID unchanged |
 | OMO 5.1.46 | Verified native fixture | Owner bridge; original OMO launcher/config roots/extensions retained, not replaced by Pi |
 | OpenCode 2.1.4 | Conditional adapter | `mini --session ID --fork`; installed Herdr integration must report `ses_...` ID. Local integration absent; full panel E2E unverified |
 | Copilot CLI 1.0.80 | Conditional adapter | Experimental headless `sessions.fork`; durable source in matching storage root and trusted Herdr integration. Native event survived restart; full TUI/provider E2E unverified |
-| Cursor Agent 2026.10.22 | Blocked before destination | `/fork` exists, but source resume can write original metadata; no safe public offline fork API verified |
+| Cursor Agent 2026.11.22 | Store snapshot | No `--fork` flag. The source store is read, including its WAL, into a new session id. The child runs `cursor --resume NEW_ID`. `/fork` is not sent. Read-only and historical modes stay rejected |
 | Antigravity 1.4.7 | Blocked before destination | Interactive `/fork` exists; no documented offline fork API without concurrent source resume |
 | Hermes, local installation | Blocked before destination | Dependency environment unavailable; native branch drops tool history, portability import can repair storage or omit metadata |
 
 Recognition is not a support claim. Blocked harnesses create no destination and
-receive no input. Cursor/Antigravity still offer manual `/fork`, which switches the
-invoking terminal; this is not the plugin's independent-panel workflow. No Hermes
+receive no input. Antigravity still offers manual `/fork`, which switches the
+invoking terminal; this is not the plugin's independent-panel workflow. Cursor's
+panel fork does not use that command. No Hermes
 dependency repair, storage clone or service restart is attempted. Same-ID resume is
 never a substitute for a fork. See the limitations under Verification.
 
@@ -101,8 +104,10 @@ git clone https://github.com/seungwonme/herdr-fork-from-message.git ~/.agents/pl
 herdr --session default plugin link ~/.agents/plugins/herdr-fork-from-message
 ```
 
-Claude, Codex, OpenCode and Copilot need their matching Herdr integration enabled
-in the **parent**. Do not disable parent hooks before identity is reported.
+Claude, Codex, Grok, Cursor, OpenCode and Copilot need their matching Herdr
+integration enabled in the **parent**. Do not disable parent hooks before identity
+is reported. Grok's hook is `herdr integration install grok` after the `grok`
+binary exists. Cursor's installed hook reports the session id this fork reads.
 Every Claude fork receives an explicit new `--session-id`; only its optional
 read-only child disables hooks. OpenCode/Copilot use configuration roots from the
 invoking environment, not an owner snapshot: custom XDG/config roots must match the
@@ -149,6 +154,8 @@ launch and its identity is checked after child startup. Native paths are:
 
 ```text
 claude --resume ID --fork-session --session-id NEW_ID
+grok --resume ID --fork-session --session-id NEW_ID
+cursor --resume NEW_ID
 codex fork ID
 omp --fork PATH
 pi --fork PATH
@@ -256,8 +263,9 @@ Only `--mode read-only` or the read-only action applies these controls:
 - OMP: `read/grep/glob`, explicit guard extension only, goal-disabled child overlay;
   every other tool call is denied, including dynamically introduced names.
 
-New Pi/OMO/OpenCode/Copilot read-only modes are **unverified and rejected before
-creating a destination**. Native fork support does not imply read-only support.
+New Pi/OMO/OpenCode/Copilot/Cursor/Grok read-only modes are **unverified and
+rejected before creating a destination**. Native fork support does not imply
+read-only support.
 The child policy treats inherited work as background and forbids contacting the parent.
 These are model-tool restrictions, not an OS filesystem sandbox. Shared files,
 trusted runtime extensions, user terminal commands and changed permissions remain
@@ -289,7 +297,7 @@ daemon, its SessionStart hook runs in the daemon's environment, so a test pane n
 reports a session ID. `claude-proxy` and `codex-proxy` need a human terminal because
 the launchers refuse agent sessions; the tester reports `skipped` and never clears
 agent markers. It never answers trust or approval dialogs: a blocked pane fails the
-case with a screen excerpt. Pi, OMO, OpenCode and Copilot are not covered.
+case with a screen excerpt. Pi, OMO, OpenCode, Copilot, Cursor and Grok are not covered.
 
 ## Verification
 
@@ -319,8 +327,10 @@ It was not installed as part of QA.
 
 No provider prompts were submitted. Model recall, complete tool-event fidelity and
 Copilot/OpenCode TUI E2E are not claimed. These fixtures contain no private parent
-content. Compatibility diagnostics and static API evidence do not mean all 10
-harnesses are fully supported.
+content. Compatibility diagnostics and static API evidence do not mean every
+recognized harness is fully supported. Cursor's snapshot is checked against the
+installed 2026.11.22 store shape, not by a model-recall run. Grok's flags were
+checked on 1.0.92; a live provider fork was not.
 
 ## Remove
 
@@ -341,7 +351,8 @@ credentials, global rules, skills, existing hooks or keybindings are deleted.
 - [OMP native fork](https://github.com/can1357/oh-my-pi/blob/v18.12.6/docs/session-operations-export-share-fork-resume.md#fork).
 - [Copilot fork schema](https://github.com/github/copilot-sdk/blob/v0.2.2/nodejs/src/generated/rpc.ts#L394-L410): omit `toEventId` for all events.
 - [OpenCode session selection](https://github.com/anomalyco/opencode/blob/v2.1.4/packages/cli/src/session-target.ts).
-- [Cursor slash commands](https://cursor.com/docs/cli/reference/slash-commands).
+- [Cursor slash commands](https://cursor.com/docs/cli/reference/slash-commands). Cursor 2026.11.22 still has no `--fork` flag; `/fork` switches the current process.
+- [Grok sessions](https://docs.x.ai/build/features/sessions). Checked against Grok 1.0.92 `--resume --fork-session --session-id`.
 - [Antigravity conversations](https://antigravity.google/docs/cli/conversations).
 
 [MIT license](LICENSE). Upstream attribution retained.
