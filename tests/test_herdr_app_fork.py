@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import herdr_app_fork as module
@@ -30,8 +31,16 @@ def terminal(argv, *, address="t9", state="idle", app="claude-code", cwd="/", pi
             "status": {"app": app, "state": state}, **extra}
 
 
+def user_entry(mode):
+    return {"type": "user", "permissionMode": mode, "message": {"content": "hi"}}
+
+
+def mode_entry(mode):
+    return {"type": "permission-mode", "permissionMode": mode, "sessionId": SOURCE}
+
+
 class ClaudeFixture:
-    def __init__(self, test: unittest.TestCase, **record):
+    def __init__(self, test: unittest.TestCase, modes=("bypassPermissions",), **record):
         self.root = tempfile.TemporaryDirectory()
         test.addCleanup(self.root.cleanup)
         base = Path(self.root.name)
@@ -44,11 +53,14 @@ class ClaudeFixture:
         self.write()
         self.transcript = self.config / "projects" / module.claude_project_dir(str(self.cwd)) / f"{SOURCE}.jsonl"
         self.transcript.parent.mkdir(parents=True)
-        self.transcript.write_text("{}\n", encoding="utf-8")
+        self.write_transcript([mode_entry(modes[0]) if modes else {"type": "summary"}, *[user_entry(mode) for mode in modes]])
         self.env = {"CLAUDE_CONFIG_DIR": str(self.config)}
 
     def write(self):
         (self.config / "sessions" / f"{PID}.json").write_text(json.dumps(self.record), encoding="utf-8")
+
+    def write_transcript(self, entries):
+        self.transcript.write_text("".join(json.dumps(entry) + "\n" for entry in entries), encoding="utf-8")
 
     def plan(self, argv=None, **options):
         argv = argv or ["claude", "--allow-dangerously-skip-permissions", "--permission-mode", "bypassPermissions",
@@ -80,17 +92,76 @@ class ClaudePlanTests(unittest.TestCase):
         self.assertEqual(plan.command, ["claude", "--resume", SOURCE, "--fork-session", "--model", "opus",
                                         "--permission-mode", "bypassPermissions", "--allow-dangerously-skip-permissions",
                                         "--session-id", plan.child_session_id])
-        self.assertIn("--permission-mode bypassPermissions", plan.note)
+        self.assertIn("bypassPermissions", plan.note)
 
-    def test_a_source_without_permission_options_forks_without_them(self):
-        plan = ClaudeFixture(self).plan(argv=["claude", "--model", "opus", "--resume", STALE])
+    def test_the_mode_is_the_recorded_one_not_the_launch_one(self):
+        # Launched with bypass, switched to plan since: the fork must not widen it back.
+        plan = ClaudeFixture(self, modes=("bypassPermissions", "plan")).plan()
+        self.assertEqual(plan.command[4:-2], ["--model", "opus", "--permission-mode", "plan",
+                                              "--allow-dangerously-skip-permissions"])
+        self.assertNotIn("bypassPermissions", plan.command)
+
+    def test_the_newest_user_entry_wins_and_other_entry_types_are_ignored(self):
+        fixture = ClaudeFixture(self)
+        fixture.write_transcript([user_entry("acceptEdits"), user_entry("plan"), mode_entry("bypassPermissions"),
+                                  {"type": "assistant", "permissionMode": "bypassPermissions"}])
+        plan = fixture.plan()
+        self.assertEqual(plan.command[plan.command.index("--permission-mode") + 1], "plan")
+
+    def test_a_mode_without_launch_options_is_still_the_recorded_mode(self):
+        plan = ClaudeFixture(self, modes=("acceptEdits",)).plan(argv=["claude", "--model", "opus"])
+        self.assertEqual(plan.command[4:-2], ["--model", "opus", "--permission-mode", "acceptEdits"])
+
+    def test_no_recorded_mode_passes_no_mode(self):
+        fixture = ClaudeFixture(self, modes=())
+        plan = fixture.plan()
+        self.assertEqual(plan.status, "ready", plan.reason)
+        self.assertNotIn("--permission-mode", plan.command)
+        self.assertIn("--allow-dangerously-skip-permissions", plan.command)  # it was on the source argv
+        self.assertIn("configured default", plan.note)
+        plain = fixture.plan(argv=["claude", "--model", "opus"])
+        self.assertEqual(plain.command[4:-2], ["--model", "opus"])
+        fixture.write_transcript([{"type": "user", "message": {}}, {"type": "user", "permissionMode": None}])
+        self.assertNotIn("--permission-mode", fixture.plan().command)
+
+    def test_an_unknown_recorded_mode_is_refused(self):
+        for mode in ("yolo", "BypassPermissions", ""):
+            with self.subTest(mode=mode):
+                plan = ClaudeFixture(self, modes=(mode,)).plan()
+                self.assertEqual(plan.status, "refused")
+                self.assertEqual(plan.argv, [])
+                self.assertIn("permission mode", plan.reason)
+
+    def test_every_known_mode_is_passed_on(self):
+        for mode in ("default", "acceptEdits", "plan", "auto", "dontAsk"):
+            with self.subTest(mode=mode):
+                plan = ClaudeFixture(self, modes=(mode,)).plan(argv=["claude"])
+                self.assertEqual(plan.command[plan.command.index("--permission-mode") + 1], mode)
+
+    def test_a_recorded_bypass_needs_a_bypass_launch_option(self):
+        fixture = ClaudeFixture(self, modes=("bypassPermissions",))
+        refused = fixture.plan(argv=["claude", "--model", "opus"])
+        self.assertEqual(refused.status, "refused")
+        self.assertIn("bypass", refused.reason)
+        only_mode = fixture.plan(argv=["claude", "--permission-mode=bypassPermissions"])
+        self.assertEqual(only_mode.command[4:-2], ["--permission-mode", "bypassPermissions"])
+        only_switch = fixture.plan(argv=["claude", "--allow-dangerously-skip-permissions"])
+        self.assertEqual(only_switch.command[4:-2], ["--permission-mode", "bypassPermissions",
+                                                     "--allow-dangerously-skip-permissions"])
+        narrower = fixture.plan(argv=["claude", "--permission-mode", "plan"])
+        self.assertEqual(narrower.status, "refused")
+
+    def test_the_bypass_switch_is_copied_only_when_the_source_had_it(self):
+        plan = ClaudeFixture(self, modes=("plan",)).plan(argv=["claude", "--permission-mode", "bypassPermissions"])
+        self.assertEqual(plan.command[4:-2], ["--permission-mode", "plan"])
+
+    def test_a_source_without_permission_options_forks_without_a_switch(self):
+        plan = ClaudeFixture(self, modes=("auto",)).plan(argv=["claude", "--model", "opus", "--resume", STALE])
         self.assertEqual(plan.command[:6], ["claude", "--resume", SOURCE, "--fork-session", "--model", "opus"])
-        for name in ("--permission-mode", "--allow-dangerously-skip-permissions"):
-            self.assertNotIn(name, plan.command)
-        self.assertIn("no permission options", plan.note)
+        self.assertNotIn("--allow-dangerously-skip-permissions", plan.command)
 
     def test_only_listed_options_are_copied(self):
-        plan = ClaudeFixture(self).plan(argv=[
+        plan = ClaudeFixture(self, modes=("acceptEdits",)).plan(argv=[
             "claude", "--permission-mode=acceptEdits", "--dangerously-skip-permissions", "--add-dir", "/elsewhere",
             "--settings", "{}", "--mcp-config", "x.json", "--allowedTools", "Bash", "--session-id", OTHER,
             "--continue", "--resume", STALE, "--system-prompt", "secret prompt", "do the thing"])
@@ -99,18 +170,13 @@ class ClaudePlanTests(unittest.TestCase):
                         "secret prompt", "do the thing", "--continue"):
             self.assertNotIn(dropped, plan.command)
 
-    def test_option_values_are_never_read_as_flags(self):
-        plan = ClaudeFixture(self).plan(argv=["claude", "--append-system-prompt", "--permission-mode bypassPermissions",
-                                              "--model", "opus", "--", "--permission-mode", "bypassPermissions"])
-        self.assertNotIn("--permission-mode", plan.command)
-        self.assertNotIn("bypassPermissions", plan.command)
+    def test_option_values_are_never_read_as_launch_options(self):
+        plan = ClaudeFixture(self, modes=("plan",)).plan(argv=[
+            "claude", "--append-system-prompt", "--allow-dangerously-skip-permissions", "--model", "opus", "--",
+            "--allow-dangerously-skip-permissions"])
+        self.assertNotIn("--allow-dangerously-skip-permissions", plan.command)
 
-    def test_a_repeated_option_keeps_the_last_value_once(self):
-        plan = ClaudeFixture(self).plan(argv=["claude", "--permission-mode", "plan", "--permission-mode=auto"])
-        self.assertEqual(plan.command.count("--permission-mode"), 1)
-        self.assertEqual(plan.command[plan.command.index("--permission-mode") + 1], "auto")
-
-    def test_missing_or_malformed_permission_values_are_refused_before_any_pane(self):
+    def test_missing_or_malformed_launch_values_are_refused_before_any_pane(self):
         for argv in (["claude", "--permission-mode"], ["claude", "--permission-mode", "--model", "opus"],
                      ["claude", "--permission-mode="], ["claude", "--permission-mode", "plan; rm"],
                      ["claude", "--permission-mode", "bypass Permissions"], ["claude", "--permission-mode", "-x"]):
@@ -121,18 +187,32 @@ class ClaudePlanTests(unittest.TestCase):
                 self.assertIn("--permission-mode", plan.reason)
 
     def test_read_only_forks_never_inherit_permission_options(self):
-        for agent, argv in (("claude", ["claude", "--permission-mode", "bypassPermissions", "--allow-dangerously-skip-permissions"]),
-                            ("codex", ["codex", "-s", "danger-full-access", "-a", "never", "--dangerously-bypass-approvals-and-sandbox"])):
-            with self.subTest(agent=agent):
-                self.assertEqual(module.permission_flags(agent, argv, read_only=True), [])
-                self.assertNotEqual(module.permission_flags(agent, argv), [])
-
-    def test_agents_without_an_allowlist_copy_nothing(self):
-        self.assertEqual(module.permission_flags("cursor", ["cursor-agent", "--permission-mode", "plan"]), [])
+        flags, note = module.claude_permission_flags(["claude", "--permission-mode", "bypassPermissions",
+                                                       "--allow-dangerously-skip-permissions"], "bypassPermissions", read_only=True)
+        self.assertEqual(flags, [])
+        flags, note = module.codex_permission_flags(["codex", "-s", "danger-full-access", "-a", "never",
+                                                      "--dangerously-bypass-approvals-and-sandbox"], ("never", "danger-full-access"),
+                                                     read_only=True)
+        self.assertEqual(flags, [])
 
     def test_only_the_model_and_effort_are_relayed_besides_permissions(self):
-        plan = ClaudeFixture(self).plan(argv=["claude", "--model", "opus", "--effort", "high", "--name", "x"])
+        plan = ClaudeFixture(self, modes=()).plan(argv=["claude", "--model", "opus", "--effort", "high", "--name", "x"])
         self.assertEqual(plan.command[4:-2], ["--model", "opus", "--effort", "high"])
+
+    def test_only_a_bounded_tail_of_the_transcript_is_read(self):
+        fixture = ClaudeFixture(self, modes=())
+        filler = {"type": "assistant", "message": "x" * 600}
+        # The only recorded mode is older than the tail: it cannot be proven absent, so refuse.
+        fixture.write_transcript([user_entry("plan"), *([filler] * 20)])
+        with patch.object(module, "TAIL_BYTES", 4096):
+            plan = fixture.plan()
+        self.assertEqual(plan.status, "refused")
+        self.assertIn("last part", plan.reason)
+        # A mode inside the tail is found, and the cut first line is never parsed.
+        fixture.write_transcript([user_entry("plan"), *([filler] * 20), user_entry("acceptEdits")])
+        with patch.object(module, "TAIL_BYTES", 4096):
+            plan = fixture.plan()
+        self.assertEqual(plan.command[plan.command.index("--permission-mode") + 1], "acceptEdits")
 
     def test_a_done_source_may_fork(self):
         self.assertEqual(ClaudeFixture(self).plan(state="done").status, "ready")
@@ -164,7 +244,7 @@ class ClaudePlanTests(unittest.TestCase):
         for recorded, shown in (("Sun  Dec  20 16:59:54  2026", STARTED), ("Sun Dec 06 01:02:03 2026", "Sun Dec 6 01:02:03 2026"),
                                 ("Sun Dec  6 01:02:03 2026", "Sun Dec 06 01:02:03 2026")):
             with self.subTest(recorded=recorded):
-                fixture = ClaudeFixture(self, procStart=recorded)
+                fixture = ClaudeFixture(self, modes=("auto",), procStart=recorded)
                 plan = module.plan_fork(terminal(["claude"], cwd=str(fixture.cwd)), fixture.env, start_time=lambda pid: shown)
                 self.assertEqual(plan.status, "ready", plan.reason)
 
@@ -181,7 +261,7 @@ class ClaudePlanTests(unittest.TestCase):
         self.assertIn("No live Claude session file", fixture.plan().reason)
 
     def test_refuses_when_the_session_changes_while_planning(self):
-        fixture = ClaudeFixture(self)
+        fixture = ClaudeFixture(self, modes=("auto",))
         reads = []
 
         def start_time(pid):
@@ -200,7 +280,11 @@ class ClaudePlanTests(unittest.TestCase):
         self.assertEqual(module.claude_project_dir("/home/a.b/c d/e"), "-home-a-b-c-d-e")
 
 
-def codex_files(test: unittest.TestCase, *threads, subagents=(), home=None, lock_only=()):
+def turn(approval="never", sandbox="danger-full-access"):
+    return {"type": "turn_context", "payload": {"approval_policy": approval, "sandbox_policy": {"type": sandbox}}}
+
+
+def codex_files(test: unittest.TestCase, *threads, subagents=(), home=None, lock_only=(), turns=(turn(),)):
     root = tempfile.TemporaryDirectory()
     test.addCleanup(root.cleanup)
     base = Path(home or root.name)
@@ -213,8 +297,8 @@ def codex_files(test: unittest.TestCase, *threads, subagents=(), home=None, lock
         folder.mkdir(parents=True, exist_ok=True)
         rollout = folder / f"rollout-2026-12-21T02-01-11-{thread}_{SEGMENT}.jsonl"
         source = "subagent" if thread in subagents else "user"
-        rollout.write_text(json.dumps({"type": "session_meta", "payload": {"id": thread, "thread_source": source}}) + "\n",
-                           encoding="utf-8")
+        entries = [{"type": "session_meta", "payload": {"id": thread, "thread_source": source}}, *turns]
+        rollout.write_text("".join(json.dumps(entry) + "\n" for entry in entries), encoding="utf-8")
         paths.append(str(rollout))
     return str(base), paths
 
@@ -237,22 +321,62 @@ class CodexPlanTests(unittest.TestCase):
         self.assertEqual(plan.argv[:3], ["/bin/sh", "-c", 'cd "$0" && exec "$@"'])
         self.assertEqual(plan.argv[4:], plan.command)
 
-    def test_keeps_model_profile_and_permissions_and_ignores_the_prompt(self):
+    def test_keeps_model_profile_and_the_bypass_switch_while_the_live_policy_still_matches(self):
         home, paths = codex_files(self, THREAD)
         plan = self.plan(paths, home, argv=["codex", "--no-daemon", "--profile", "work", "-m", "gpt-x", "-c", "x=1",
                                             "-s", "danger-full-access", "--ask-for-approval=never",
                                             "--dangerously-bypass-approvals-and-sandbox", "--add-dir", "/elsewhere",
                                             "write the thing"])
         self.assertEqual(plan.command, ["codex", "--no-daemon", "fork", THREAD, "--profile", "work", "-m", "gpt-x",
-                                        "--sandbox", "danger-full-access", "--ask-for-approval", "never",
                                         "--dangerously-bypass-approvals-and-sandbox"])
 
-    def test_a_codex_source_without_permission_options_forks_without_them(self):
+    def test_live_policy_narrower_than_the_launch_options_wins(self):
+        for turns, expected in (([turn("on-request", "workspace-write")], ["--ask-for-approval", "on-request", "--sandbox", "workspace-write"]),
+                                ([turn("never", "read-only")], ["--ask-for-approval", "never", "--sandbox", "read-only"]),
+                                ([turn(), turn("on-request", "read-only")], ["--ask-for-approval", "on-request", "--sandbox", "read-only"])):
+            with self.subTest(expected=expected):
+                home, paths = codex_files(self, THREAD, turns=turns)
+                plan = self.plan(paths, home, argv=["codex", "--no-daemon", "-s", "danger-full-access", "-a", "never",
+                                                    "--dangerously-bypass-approvals-and-sandbox"])
+                self.assertEqual(plan.command, ["codex", "--no-daemon", "fork", THREAD, *expected])
+                self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", plan.command)
+
+    def test_launch_options_with_a_matching_policy_but_no_bypass_switch_map_to_live_values(self):
         home, paths = codex_files(self, THREAD)
+        plan = self.plan(paths, home, argv=["codex", "--no-daemon", "-s", "danger-full-access", "-a", "never"])
+        self.assertEqual(plan.command[-4:], ["--ask-for-approval", "never", "--sandbox", "danger-full-access"])
+        self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", plan.command)
+
+    def test_a_codex_source_without_permission_options_forks_without_them(self):
+        home, paths = codex_files(self, THREAD, turns=[turn("on-request", "read-only")])
         plan = self.plan(paths, home, argv=["codex", "--no-daemon", "resume", STALE])
         self.assertEqual(plan.command, ["codex", "--no-daemon", "fork", THREAD])
+        self.assertIn("configuration", plan.note)
 
-    def test_malformed_codex_permission_values_are_refused(self):
+    def test_no_recorded_turn_passes_no_permission_options(self):
+        home, paths = codex_files(self, THREAD, turns=())
+        plan = self.plan(paths, home, argv=["codex", "--no-daemon", "-s", "danger-full-access"])
+        self.assertEqual(plan.command, ["codex", "--no-daemon", "fork", THREAD])
+        self.assertIn("configured", plan.note)
+
+    def test_unknown_recorded_policies_are_refused(self):
+        for approval, sandbox in (("granular", "read-only"), ("never", "external-sandbox"), ("untrusted", "read-only"),
+                                  (None, "read-only"), ("never", None)):
+            with self.subTest(approval=approval, sandbox=sandbox):
+                home, paths = codex_files(self, THREAD, turns=[turn(approval, sandbox)])
+                plan = self.plan(paths, home, argv=["codex", "--no-daemon", "-s", "read-only"])
+                self.assertEqual(plan.status, "refused")
+                self.assertEqual(plan.argv, [])
+
+    def test_only_a_bounded_tail_of_the_rollout_is_read(self):
+        home, paths = codex_files(self, THREAD, turns=[turn("on-request", "read-only"),
+                                                       *[{"type": "event_msg", "payload": "x" * 600}] * 20])
+        with patch.object(module, "TAIL_BYTES", 4096):
+            plan = self.plan(paths, home, argv=["codex", "--no-daemon", "-s", "read-only"])
+        self.assertEqual(plan.status, "refused")
+        self.assertIn("last part", plan.reason)
+
+    def test_malformed_codex_launch_values_are_refused(self):
         home, paths = codex_files(self, THREAD)
         for argv in (["codex", "--no-daemon", "--sandbox"], ["codex", "--no-daemon", "-a", "--model", "x"],
                      ["codex", "--no-daemon", "--sandbox=", "x"], ["codex", "--no-daemon", "-s", "read only"]):
@@ -260,6 +384,12 @@ class CodexPlanTests(unittest.TestCase):
                 plan = self.plan(paths, home, argv=argv)
                 self.assertEqual(plan.status, "refused")
                 self.assertEqual(plan.argv, [])
+
+    def test_codex_model_profile_and_prompt_handling_is_unchanged(self):
+        home, paths = codex_files(self, THREAD)
+        plan = self.plan(paths, home, argv=["codex", "--no-daemon", "--profile", "work", "-m", "gpt-x", "-c", "x=1",
+                                            "--add-dir", "/elsewhere", "write the thing"])
+        self.assertEqual(plan.command, ["codex", "--no-daemon", "fork", THREAD, "--profile", "work", "-m", "gpt-x"])
 
     def test_sub_agent_threads_are_not_candidates(self):
         home, paths = codex_files(self, THREAD, subagents=(SUBAGENT,))
@@ -375,6 +505,52 @@ class RefusalTests(unittest.TestCase):
     def test_reported_agent_must_match_the_process(self):
         plan = self.plan(terminal(["codex"], app="claude-code"))
         self.assertEqual(plan.status, "refused")
+
+
+class BackwardLinesTests(unittest.TestCase):
+    def file(self, text):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = Path(folder.name) / "log.jsonl"
+        path.write_bytes(text)
+        return path
+
+    def test_yields_every_line_newest_first_across_chunk_boundaries(self):
+        lines = [("line %d " % number + "x" * (number % 37)).encode() for number in range(300)]
+        path = self.file(b"\n".join(lines) + b"\n")
+        with patch.object(module.BackwardLines, "CHUNK", 64):
+            reader = module.BackwardLines(path)
+            got = list(reader)
+        self.assertEqual(got, [b""] + lines[::-1])
+        self.assertTrue(reader.complete)
+
+    def test_the_limit_stops_the_scan_and_never_yields_a_cut_line(self):
+        lines = [b"entry %04d" % number for number in range(500)]
+        path = self.file(b"\n".join(lines) + b"\n")
+        with patch.object(module.BackwardLines, "CHUNK", 100):
+            reader = module.BackwardLines(path, limit=1000)
+            got = list(reader)
+        self.assertFalse(reader.complete)
+        self.assertTrue(set(got) <= set(lines) | {b""})
+        self.assertEqual(got[1], lines[-1])
+        self.assertLess(len(got), len(lines))
+
+    def test_a_caller_that_stops_early_reads_only_what_it_needs(self):
+        path = self.file(b"old\n" * 100000 + b"newest\n")
+        reader = module.BackwardLines(path)
+        iterator = iter(reader)
+        self.assertEqual([next(iterator), next(iterator)], [b"", b"newest"])
+        self.assertFalse(reader.complete)
+
+    def test_empty_files_and_files_without_a_final_newline(self):
+        reader = module.BackwardLines(self.file(b""))
+        self.assertEqual(list(reader), [b""])
+        self.assertTrue(reader.complete)
+        self.assertEqual(list(module.BackwardLines(self.file(b"a\nb"))), [b"b", b"a"])
+
+    def test_a_missing_file_is_a_refusal(self):
+        with self.assertRaises(module.Refused):
+            list(module.BackwardLines("/nonexistent/file"))
 
 
 class LaunchTests(unittest.TestCase):

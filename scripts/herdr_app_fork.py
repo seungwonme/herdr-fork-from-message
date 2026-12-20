@@ -68,12 +68,6 @@ class Plan:
     note: str = ""
 
 
-def permission_note(agent: str, process: Mapping[str, Any]) -> str:
-    copied = permission_flags(agent, entrypoint_argv(dict(process)))
-    shown = f"permission options copied from the source: {' '.join(copied)}" if copied else "no permission options on the source"
-    return f"{shown}; shared checkout"
-
-
 def refused(reason: str, **extra: Any) -> Plan:
     return Plan(status="refused", reason=reason, **extra)
 
@@ -151,8 +145,11 @@ def require_directory(path: Any, what: str) -> str:
 # --- Permission options (app only) -----------------------------------------
 #
 # The TUI engine drops permission flags on purpose (`safe_launch_flags`). In the app the person chose
-# to keep the source conversation's permission mode in its fork, so these exact options, and nothing
-# else, are copied from the source's live foreground argv. This is the one place to change that.
+# to keep the source conversation's *current* permission mode in its fork. The launch arguments only
+# say how the process started: the mode can have been narrowed since (Shift+Tab, /permissions), and
+# copying the launch value would widen it. So the value comes from what the harness recorded at the
+# source's last turn, and the launch arguments only decide which switches and options apply at all.
+# This is the one place to change that.
 PERMISSION_VALUE_FLAGS = {
     "claude": {"--permission-mode": "--permission-mode"},
     "codex": {"--sandbox": "--sandbox", "-s": "--sandbox",
@@ -163,16 +160,19 @@ PERMISSION_BARE_FLAGS = {
     "codex": ("--dangerously-bypass-approvals-and-sandbox",),
 }
 PERMISSION_VALUE_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
+CLAUDE_MODES = ("default", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions")
+# The values `codex fork --help` accepts in 0.179.0, and the sandbox policy types it can name.
+CODEX_APPROVALS = ("on-request", "never")
+CODEX_SANDBOXES = ("read-only", "workspace-write", "danger-full-access")
+TAIL_BYTES = 64 << 20
 
 
-def permission_flags(agent: str, argv: Sequence[str], *, read_only: bool = False) -> list[str]:
-    """The source's permission options, as canonical `--flag value` pairs and bare flags.
+def declared_permission_options(agent: str, argv: Sequence[str]) -> tuple[dict[str, str], list[str]]:
+    """The permission options the source was launched with: ({--flag: value}, [bare flags]).
 
-    A read-only fork never inherits them. Prompts, credentials, session selectors and unknown
-    flags are not copied. A listed option with a missing or malformed value is refused, because
-    silently dropping it would start the fork in a different permission mode than the source."""
-    if read_only or agent not in PERMISSION_VALUE_FLAGS:
-        return []
+    Prompts, credentials, session selectors and unknown flags are ignored, and an option's value is
+    never read as a flag. A listed option with a missing or malformed value is refused: ignoring it
+    would hide which permission options the source actually had."""
     values = PERMISSION_VALUE_FLAGS[agent]
     bare = PERMISSION_BARE_FLAGS[agent]
     found: dict[str, str] = {}
@@ -192,7 +192,7 @@ def permission_flags(agent: str, argv: Sequence[str], *, read_only: bool = False
             else:
                 value = ""
             if not PERMISSION_VALUE_RE.fullmatch(value):
-                raise Refused(f"Cannot copy the source's {values[flag]}: its value is missing or malformed. Nothing was started")
+                raise Refused(f"Cannot read the source's {values[flag]}: its value is missing or malformed. Nothing was started")
             found[values[flag]] = value
         elif item in bare:
             if item not in switches:
@@ -201,7 +201,110 @@ def permission_flags(agent: str, argv: Sequence[str], *, read_only: bool = False
             # The value of another option (a prompt, a model name) must not be read as a flag.
             index += 1
         index += 1
-    return [part for name, value in found.items() for part in (name, value)] + switches
+    return found, switches
+
+
+class BackwardLines:
+    """Lines of a file, newest first, read backward in 1 MiB chunks and at most `limit` bytes in all.
+
+    Transcripts and rollouts can be hundreds of megabytes and a long agent run can put tens of megabytes
+    of tool output after the last message, so the scan stops as soon as the caller does. After the loop,
+    `complete` says whether the start of the file was reached (false: older lines were not looked at)."""
+    CHUNK = 1 << 20
+
+    def __init__(self, path: Path | str, limit: int | None = None):
+        self.path, self.limit, self.complete = path, limit or TAIL_BYTES, False
+
+    def __iter__(self):
+        try:
+            with open(self.path, "rb") as stream:
+                position = stream.seek(0, os.SEEK_END)
+                budget, carry = self.limit, b""
+                while position > 0 and budget > 0:
+                    step = min(self.CHUNK, position, budget)
+                    position -= step
+                    budget -= step
+                    stream.seek(position)
+                    parts = (stream.read(step) + carry).split(b"\n")
+                    carry = parts[0]  # whole only once the start of the file is reached
+                    yield from reversed(parts[1:])
+                if position == 0:
+                    yield carry
+                    self.complete = True
+        except OSError:
+            raise Refused("The source conversation's recorded permissions cannot be read") from None
+
+
+def claude_recorded_mode(transcript: Path | str) -> str | None:
+    """The permission mode on the newest `user` entry of the transcript, or None when none records it."""
+    lines = BackwardLines(transcript)
+    for line in lines:
+        if b'"permissionMode"' not in line:
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(record, dict) and record.get("type") == "user" and isinstance(record.get("permissionMode"), str):
+            mode = record["permissionMode"]
+            if mode not in CLAUDE_MODES:
+                raise Refused(f"The source's recorded permission mode ({mode[:40]}) is not one this fork knows. Nothing was started")
+            return mode
+    if not lines.complete:
+        raise Refused("The source's permission mode was not found in the last part of its transcript. Nothing was started")
+    return None
+
+
+def claude_permission_flags(argv: Sequence[str], recorded: str | None, *, read_only: bool = False) -> tuple[list[str], str]:
+    """Flags and a note. The mode is the recorded one; the bypass switch only if the source had it."""
+    if read_only:
+        return [], "read-only forks do not inherit permission options"
+    declared, switches = declared_permission_options("claude", argv)
+    if recorded is None:
+        return switches, "no permission mode is recorded in the source's transcript, so the fork uses your configured default"
+    if recorded == "bypassPermissions" and not (switches or declared.get("--permission-mode") == "bypassPermissions"):
+        raise Refused("The source's transcript records bypassPermissions, but it was not launched with a bypass option, "
+                      "so that mode cannot be verified. Nothing was started")
+    return ["--permission-mode", recorded, *switches], f"permission mode {recorded}, as the source's last message recorded it"
+
+
+def codex_recorded_policy(rollout: Path | str) -> tuple[str, str] | None:
+    """(approval policy, sandbox type) of the newest `turn_context` of the rollout, or None."""
+    lines = BackwardLines(rollout)
+    for line in lines:
+        if b'"turn_context"' not in line:
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(record, dict) or record.get("type") != "turn_context" or not isinstance(record.get("payload"), dict):
+            continue
+        payload = record["payload"]
+        approval = payload.get("approval_policy")
+        sandbox = payload.get("sandbox_policy")
+        sandbox = sandbox.get("type") if isinstance(sandbox, dict) else None
+        if approval not in CODEX_APPROVALS or sandbox not in CODEX_SANDBOXES:
+            raise Refused("The source's recorded approval policy or sandbox is not one this fork can pass on. Nothing was started")
+        return approval, sandbox
+    if not lines.complete:
+        raise Refused("The source's permissions were not found in the last part of its conversation file. Nothing was started")
+    return None
+
+
+def codex_permission_flags(argv: Sequence[str], recorded: tuple[str, str] | None, *, read_only: bool = False) -> tuple[list[str], str]:
+    if read_only:
+        return [], "read-only forks do not inherit permission options"
+    declared, switches = declared_permission_options("codex", argv)
+    if not declared and not switches:
+        return [], "the source relied on the Codex configuration, which the fork reads too"
+    if recorded is None:
+        return [], "no turn is recorded in the source's conversation file, so the fork uses your configured permissions"
+    approval, sandbox = recorded
+    bypass = "--dangerously-bypass-approvals-and-sandbox"
+    if bypass in switches and approval == "never" and sandbox == "danger-full-access":
+        return [bypass], "bypass, still the source's recorded policy"
+    return ["--ask-for-approval", approval, "--sandbox", sandbox], f"approval {approval} and sandbox {sandbox}, as the source's last turn recorded them"
 
 
 # --- Claude Code -----------------------------------------------------------
@@ -258,7 +361,7 @@ def read_claude_session(config: Path, pid: int, start_time: Callable[[int], str]
     return record
 
 
-def plan_claude(process: Mapping[str, Any], env: Mapping[str, str], start_time: Callable[[int], str]) -> tuple[str, str, str, list[str]]:
+def plan_claude(process: Mapping[str, Any], env: Mapping[str, str], start_time: Callable[[int], str]) -> tuple[str, str, str, list[str], str]:
     config = claude_config_dir(env)
     session = read_claude_session(config, process["pid"], start_time)
     session_id, cwd = session["sessionId"], session["cwd"]
@@ -268,12 +371,13 @@ def plan_claude(process: Mapping[str, Any], env: Mapping[str, str], start_time: 
     launch = fork_launch("claude", session_id, entrypoint_argv(dict(process)), {}, read_only=False,
                          bridge=ROOT / "scripts/runtime_bridge.ts", omp_overlay=ROOT / "scripts/read-only-omp.yml")
     child_id = str(uuid.uuid4())
-    command = [*launch.argv, *permission_flags("claude", entrypoint_argv(dict(process))), "--session-id", child_id]
+    flags, note = claude_permission_flags(entrypoint_argv(dict(process)), claude_recorded_mode(transcript))
+    command = [*launch.argv, *flags, "--session-id", child_id]
     # The session file is the only identity source: confirm it did not change while planning.
     again = read_claude_session(config, process["pid"], start_time)
     if again["sessionId"] != session_id or again["cwd"] != cwd:
         raise Refused("The Claude conversation changed while planning the fork")
-    return session_id, child_id, cwd, command
+    return session_id, child_id, cwd, command, note
 
 
 # --- Codex -----------------------------------------------------------------
@@ -355,10 +459,11 @@ def codex_options(process: Mapping[str, Any]) -> list[str]:
     return [item for item in argv[1:] if item != "--no-daemon"]
 
 
-def plan_codex(process: Mapping[str, Any], env: Mapping[str, str], list_paths: Callable[[int], list[str]]) -> tuple[str | None, str, list[str], bool]:
-    """Return (source id, cwd, command, picker). The app starts Codex with --no-daemon, so the fork does too."""
+def plan_codex(process: Mapping[str, Any], env: Mapping[str, str], list_paths: Callable[[int], list[str]]) -> tuple[str | None, str, list[str], bool, str]:
+    """Return (source id, cwd, command, picker, note). The app starts Codex with --no-daemon, so the fork does too."""
     cwd = require_directory(process.get("cwd"), "The Codex working directory")
-    thread, held = live_codex_thread(list_paths(process["pid"]), env)
+    paths = list_paths(process["pid"])
+    thread, held = live_codex_thread(paths, env)
     if thread is None:
         if codex_options(process):
             if held:
@@ -367,14 +472,16 @@ def plan_codex(process: Mapping[str, Any], env: Mapping[str, str], list_paths: C
             raise Refused("No Codex conversation is held by this process (a shared Codex daemon owns it), so its live "
                           "conversation cannot be proven. Nothing was started")
         # A plain codex has no launch arguments to lose: the native picker lets the person choose.
-        return None, cwd, ["codex", "--no-daemon", "fork"], True
+        return None, cwd, ["codex", "--no-daemon", "fork"], True, "no live Codex conversation was proven; choose the source in Codex's fork picker"
     launch = fork_launch("codex", thread, entrypoint_argv(dict(process)), {}, read_only=False,
                          bridge=ROOT / "scripts/runtime_bridge.ts", omp_overlay=ROOT / "scripts/read-only-omp.yml")
-    command = ["codex", "--no-daemon", *launch.argv[1:], *permission_flags("codex", entrypoint_argv(dict(process)))]
+    rollout = held_codex_threads(paths)[1][thread]
+    flags, note = codex_permission_flags(entrypoint_argv(dict(process)), codex_recorded_policy(rollout))
+    command = ["codex", "--no-daemon", *launch.argv[1:], *flags]
     # The held files are the only identity source: confirm them again after building the command.
     if live_codex_thread(list_paths(process["pid"]), env)[0] != thread:
         raise Refused("The Codex conversation changed while planning the fork")
-    return thread, cwd, command, False
+    return thread, cwd, command, False, note
 
 
 # --- Entry points ----------------------------------------------------------
@@ -392,15 +499,11 @@ def plan_fork(raw: Any, env: Mapping[str, str] | None = None, *,
         require_supported(agent)
         require_idle(status.get("state"))
         if agent == "claude":
-            source_id, child_id, cwd, command = plan_claude(process, environment, start_time)
-            return Plan("ready", agent, launch_in(cwd, command), command, cwd, None, source_id, child_id, source,
-                        permission_note(agent, process))
-        source_id, cwd, command, picker = plan_codex(process, environment, list_paths)
-        if picker:
-            return Plan("awaiting_selection", agent, launch_in(cwd, command), command, cwd, None, None, None, source,
-                        "no live Codex conversation was proven; choose the source in Codex's fork picker")
-        return Plan("ready", agent, launch_in(cwd, command), command, cwd, None, source_id, None, source,
-                    permission_note(agent, process))
+            source_id, child_id, cwd, command, note = plan_claude(process, environment, start_time)
+            return Plan("ready", agent, launch_in(cwd, command), command, cwd, None, source_id, child_id, source, note)
+        source_id, cwd, command, picker, note = plan_codex(process, environment, list_paths)
+        return Plan("awaiting_selection" if picker else "ready", agent, launch_in(cwd, command), command, cwd, None,
+                    source_id, None, source, note)
     except (Refused, ContractError) as exc:
         return refused(str(exc), agent=agent, source=source)
 

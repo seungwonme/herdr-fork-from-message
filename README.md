@@ -131,20 +131,24 @@ Codex: `codex --no-daemon fork SOURCE_ID --model ... --profile ...`. The engine'
 allowlisted launch options are copied (see "Native launches"): `--model`/`--effort` for Claude,
 `--model`/`--profile` for Codex. `--no-daemon` is always added to Codex, as the app starts it.
 
-**App-only difference: permission options are copied.** The TUI engine never relays permission
-flags. In the app the fork keeps the source conversation's permission mode (a design choice of the
-person using it), so these options, read from the source's live foreground argv and only when
-present, are added by an app-only allowlist in `herdr_app_fork.py` (`permission_flags`):
+**App-only difference: the source's current permission mode is copied.** The TUI engine never relays
+permission flags. In the app the fork keeps the source conversation's permission mode (a design choice
+of the person using it). The mode comes from what the harness recorded at the source's **last turn**,
+not from the launch arguments: a source launched with bypass and later switched to a narrower mode
+(Shift+Tab) must not fork back into bypass. Changes made after the last message are not visible, because
+neither harness records a switch until the next turn. The code is `claude_permission_flags` and
+`codex_permission_flags` in `herdr_app_fork.py`. The file is read backward and stops at the newest match, and never more than the last 64 MiB.
 
-| Harness | Copied from the source |
-| --- | --- |
-| Claude Code | `--permission-mode <value>` (also `--permission-mode=<value>`), `--allow-dangerously-skip-permissions` |
-| Codex | `--sandbox`/`-s <value>`, `--ask-for-approval`/`-a <value>`, `--dangerously-bypass-approvals-and-sandbox` |
+| Harness | Recorded value (newest wins) | Passed to the fork |
+| --- | --- | --- |
+| Claude Code | `permissionMode` of the newest `type: "user"` transcript entry. One of `default`, `acceptEdits`, `plan`, `auto`, `dontAsk`, `bypassPermissions`; anything else is refused | `--permission-mode <recorded>`, plus `--allow-dangerously-skip-permissions` only when it is on the source's launch arguments. No recorded entry: no `--permission-mode` (the fork uses your configured default) |
+| Codex | `approval_policy` and `sandbox_policy.type` of the newest `turn_context` rollout entry (`on-request`/`never`, `read-only`/`workspace-write`/`danger-full-access`; anything else is refused) | `--ask-for-approval` and `--sandbox` with those values, only when the source was launched with a permission option (otherwise the fork reads the same Codex configuration). `--dangerously-bypass-approvals-and-sandbox` only when it is on the launch arguments and the recorded policy is still `never` plus `danger-full-access`. No recorded turn: nothing |
 
-A source without these options forks without them. A listed option with a missing or malformed value
-is refused before any pane exists, because dropping it would silently change the permission mode.
-Prompts, credentials, `--resume`/`--continue`/`--session-id` values and every unknown flag are never
-copied, and an option's value is never read as a flag. A read-only fork would not inherit them (the
+A recorded `bypassPermissions` is passed on only if the source was launched with `--allow-dangerously-skip-permissions`
+or `--permission-mode bypassPermissions`; otherwise the fork is refused, because that mode cannot be verified.
+The launch arguments still decide which options apply at all. A listed option with a missing or malformed value
+is refused. Prompts, credentials, `--resume`/`--continue`/`--session-id` values and every unknown flag are
+never copied, and an option's value is never read as a flag. A read-only fork would not inherit any of this (the
 app does not expose read-only mode). The TUI plugin's `safe_launch_flags` contract is unchanged.
 
 Why the key opens an overlay. `mod.open:panel-fork` opens the mod as an invisible 1x1
