@@ -137,17 +137,41 @@ class ClaudePlanTests(unittest.TestCase):
         plan = ClaudeFixture(self, modes=("acceptEdits",)).plan(argv=["claude", "--model", "opus"])
         self.assertEqual(plan.command[4:-2], ["--model", "opus", "--permission-mode", "acceptEdits"])
 
-    def test_no_recorded_mode_passes_no_mode(self):
+    def test_no_recorded_mode_and_no_launch_mode_passes_no_mode(self):
         fixture = ClaudeFixture(self, modes=())
-        plan = fixture.plan()
-        self.assertEqual(plan.status, "ready", plan.reason)
-        self.assertNotIn("--permission-mode", plan.command)
-        self.assertIn("--allow-dangerously-skip-permissions", plan.command)  # it was on the source argv
-        self.assertIn("configured default", plan.note)
         plain = fixture.plan(argv=["claude", "--model", "opus"])
+        self.assertEqual(plain.status, "ready", plain.reason)
         self.assertEqual(plain.command[4:-2], ["--model", "opus"])
+        self.assertIn("configured default", plain.note)
+        switch_only = fixture.plan(argv=["claude", "--allow-dangerously-skip-permissions"])
+        self.assertNotIn("--permission-mode", switch_only.command)
+        self.assertIn("--allow-dangerously-skip-permissions", switch_only.command)  # it was on the source argv
         fixture.write_transcript([{"type": "user", "message": {}}, {"type": "user", "permissionMode": None}])
-        self.assertNotIn("--permission-mode", fixture.plan().command)
+        self.assertNotIn("--permission-mode", fixture.plan(argv=["claude"]).command)
+
+    def test_no_recorded_mode_falls_back_to_the_launch_mode_not_the_configured_default(self):
+        fixture = ClaudeFixture(self, modes=())  # the source was just started: no message, so no entry
+        for argv in (["claude", "--permission-mode", "plan"], ["claude", "--permission-mode=plan"]):
+            with self.subTest(argv=argv):
+                plan = fixture.plan(argv=argv)
+                self.assertEqual(plan.status, "ready", plan.reason)
+                self.assertEqual(plan.command[4:-2], ["--permission-mode", "plan"])
+                self.assertIn("launch options", plan.note)
+        both = fixture.plan(argv=["claude", "--allow-dangerously-skip-permissions", "--permission-mode", "bypassPermissions"])
+        self.assertEqual(both.command[4:-2], ["--permission-mode", "bypassPermissions", "--allow-dangerously-skip-permissions"])
+
+    def test_a_recorded_mode_wins_over_the_launch_mode(self):
+        plan = ClaudeFixture(self, modes=("plan",)).plan(argv=["claude", "--permission-mode", "acceptEdits"])
+        self.assertEqual(plan.command[4:-2], ["--permission-mode", "plan"])
+
+    def test_an_unknown_launch_mode_is_refused_when_nothing_is_recorded(self):
+        fixture = ClaudeFixture(self, modes=())
+        for argv in (["claude", "--permission-mode", "yolo"], ["claude", "--permission-mode=BypassPermissions"]):
+            with self.subTest(argv=argv):
+                plan = fixture.plan(argv=argv)
+                self.assertEqual(plan.status, "refused")
+                self.assertEqual(plan.argv, [])
+                self.assertIn("permission mode", plan.reason)
 
     def test_an_unknown_recorded_mode_is_refused(self):
         for mode in ("yolo", "BypassPermissions", ""):
@@ -346,7 +370,7 @@ class CodexPlanTests(unittest.TestCase):
         home, paths = codex_files(self, THREAD)
         plan = self.plan(paths, home)
         self.assertEqual(plan.status, "ready", plan.reason)
-        self.assertEqual(plan.command, ["codex", "--no-daemon", "fork", THREAD])
+        self.assertEqual(plan.command[:4], ["codex", "--no-daemon", "fork", THREAD])
         self.assertEqual(plan.source_session_id, THREAD)
         self.assertNotIn(STALE, plan.command)
         self.assertEqual(plan.argv[:3], ["/bin/sh", "-c", 'cd "$0" && exec "$@"'])
@@ -378,17 +402,46 @@ class CodexPlanTests(unittest.TestCase):
         self.assertEqual(plan.command[-4:], ["--ask-for-approval", "never", "--sandbox", "danger-full-access"])
         self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", plan.command)
 
-    def test_a_codex_source_without_permission_options_forks_without_them(self):
-        home, paths = codex_files(self, THREAD, turns=[turn("on-request", "read-only")])
-        plan = self.plan(paths, home, argv=["codex", "--no-daemon", "resume", STALE])
-        self.assertEqual(plan.command, ["codex", "--no-daemon", "fork", THREAD])
-        self.assertIn("configuration", plan.note)
+    def test_a_codex_source_without_permission_options_still_gets_its_recorded_policy(self):
+        # It relied on config.toml and was narrowed in the session (/approvals): config would be wider.
+        home, paths = codex_files(self, THREAD, turns=[turn(), turn("on-request", "read-only")])
+        for argv in (["codex", "--no-daemon", "resume", STALE], ["codex", "--no-daemon"]):
+            with self.subTest(argv=argv):
+                plan = self.plan(paths, home, argv=argv)
+                self.assertEqual(plan.command, ["codex", "--no-daemon", "fork", THREAD,
+                                                "--ask-for-approval", "on-request", "--sandbox", "read-only"])
+                self.assertIn("last turn recorded", plan.note)
 
-    def test_no_recorded_turn_passes_no_permission_options(self):
+    def test_a_recorded_full_access_policy_is_passed_as_values_never_as_the_bypass_switch(self):
+        home, paths = codex_files(self, THREAD)  # never + danger-full-access, as in the machine's config
+        plan = self.plan(paths, home, argv=["codex", "--no-daemon", "resume", STALE])
+        self.assertEqual(plan.command[-4:], ["--ask-for-approval", "never", "--sandbox", "danger-full-access"])
+        self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", plan.command)
+
+    def test_no_recorded_turn_and_no_launch_options_pass_nothing(self):
         home, paths = codex_files(self, THREAD, turns=())
-        plan = self.plan(paths, home, argv=["codex", "--no-daemon", "-s", "danger-full-access"])
-        self.assertEqual(plan.command, ["codex", "--no-daemon", "fork", THREAD])
-        self.assertIn("configured", plan.note)
+        for argv in (["codex", "--no-daemon"], ["codex", "--no-daemon", "--dangerously-bypass-approvals-and-sandbox"]):
+            with self.subTest(argv=argv):
+                plan = self.plan(paths, home, argv=argv)
+                self.assertEqual(plan.status, "ready", plan.reason)
+                self.assertEqual(plan.command, ["codex", "--no-daemon", "fork", THREAD])  # the bypass switch cannot be confirmed
+                self.assertIn("configured", plan.note)
+
+    def test_no_recorded_turn_falls_back_to_the_launch_values_not_the_configuration(self):
+        home, paths = codex_files(self, THREAD, turns=())
+        plan = self.plan(paths, home, argv=["codex", "--no-daemon", "-s", "read-only", "--ask-for-approval=on-request"])
+        self.assertEqual(plan.command, ["codex", "--no-daemon", "fork", THREAD, "--ask-for-approval", "on-request", "--sandbox", "read-only"])
+        self.assertIn("launched with", plan.note)
+        half = self.plan(paths, home, argv=["codex", "--no-daemon", "--sandbox", "workspace-write"])
+        self.assertEqual(half.command, ["codex", "--no-daemon", "fork", THREAD, "--sandbox", "workspace-write"])
+
+    def test_an_unpassable_launch_value_is_refused_when_no_turn_is_recorded(self):
+        home, paths = codex_files(self, THREAD, turns=())
+        for argv in (["codex", "--no-daemon", "-a", "untrusted"], ["codex", "--no-daemon", "-s", "external-sandbox"]):
+            with self.subTest(argv=argv):
+                plan = self.plan(paths, home, argv=argv)
+                self.assertEqual(plan.status, "refused")
+                self.assertEqual(plan.argv, [])
 
     def test_unknown_recorded_policies_are_refused(self):
         for approval, sandbox in (("granular", "read-only"), ("never", "external-sandbox"), ("untrusted", "read-only"),
@@ -420,7 +473,8 @@ class CodexPlanTests(unittest.TestCase):
         home, paths = codex_files(self, THREAD)
         plan = self.plan(paths, home, argv=["codex", "--no-daemon", "--profile", "work", "-m", "gpt-x", "-c", "x=1",
                                             "--add-dir", "/elsewhere", "write the thing"])
-        self.assertEqual(plan.command, ["codex", "--no-daemon", "fork", THREAD, "--profile", "work", "-m", "gpt-x"])
+        self.assertEqual(plan.command, ["codex", "--no-daemon", "fork", THREAD, "--profile", "work", "-m", "gpt-x",
+                                        "--ask-for-approval", "never", "--sandbox", "danger-full-access"])
 
     def test_sub_agent_threads_are_not_candidates(self):
         home, paths = codex_files(self, THREAD, subagents=(SUBAGENT,))

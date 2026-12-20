@@ -265,7 +265,15 @@ def claude_permission_flags(argv: Sequence[str], recorded: str | None, *, read_o
         return [], "read-only forks do not inherit permission options"
     declared, switches = declared_permission_options("claude", argv)
     if recorded is None:
-        return switches, "no permission mode is recorded in the source's transcript, so the fork uses your configured default"
+        # Nothing recorded yet (no message sent): the launch option is the only statement of the mode, and
+        # dropping it would start the fork at the configured default, which can be wider.
+        launched = declared.get("--permission-mode")
+        if launched is None:
+            return switches, "no permission mode is recorded in the source's transcript, so the fork uses your configured default"
+        if launched not in CLAUDE_MODES:
+            raise Refused(f"The source's launch permission mode ({launched[:40]}) is not one this fork knows. Nothing was started")
+        return ["--permission-mode", launched, *switches], (
+            f"permission mode {launched} from the source's launch options, because its transcript records none yet")
     if recorded == "bypassPermissions" and not (switches or declared.get("--permission-mode") == "bypassPermissions"):
         raise Refused("The source's transcript records bypassPermissions, but it was not launched with a bypass option, "
                       "so that mode cannot be verified. Nothing was started")
@@ -297,13 +305,24 @@ def codex_recorded_policy(rollout: Path | str) -> tuple[str, str] | None:
 
 
 def codex_permission_flags(argv: Sequence[str], recorded: tuple[str, str] | None, *, read_only: bool = False) -> tuple[list[str], str]:
+    """Flags and a note. A recorded policy is always passed on, even when the source was launched without
+    permission options: it may have relied on the configuration and been narrowed in the session since
+    (/approvals), and the fork would otherwise start at the configured, possibly wider, policy."""
     if read_only:
         return [], "read-only forks do not inherit permission options"
     declared, switches = declared_permission_options("codex", argv)
-    if not declared and not switches:
-        return [], "the source relied on the Codex configuration, which the fork reads too"
     if recorded is None:
-        return [], "no turn is recorded in the source's conversation file, so the fork uses your configured permissions"
+        # No turn recorded: only the launch options say anything. They are passed on as given (never the
+        # bypass switch, which nothing can confirm); with none, the fork reads the configuration like the source did.
+        flags: list[str] = []
+        for flag, allowed in (("--ask-for-approval", CODEX_APPROVALS), ("--sandbox", CODEX_SANDBOXES)):
+            if flag in declared:
+                if declared[flag] not in allowed:
+                    raise Refused(f"The source's launch {flag} value ({declared[flag][:40]}) is not one this fork can pass on. Nothing was started")
+                flags += [flag, declared[flag]]
+        if flags:
+            return flags, "no turn is recorded in the source's conversation file, so the fork uses the permission options the source was launched with"
+        return [], "no turn is recorded in the source's conversation file and no permission option was declared, so the fork uses your configured permissions"
     approval, sandbox = recorded
     bypass = "--dangerously-bypass-approvals-and-sandbox"
     if bypass in switches and approval == "never" and sandbox == "danger-full-access":
