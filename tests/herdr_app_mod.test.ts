@@ -1,0 +1,255 @@
+import { beforeEach, describe, expect, mock, test } from "bun:test";
+
+// The mod runs inside the Herdr app against its `herdr` module. Replace that
+// module with a recorder so the mod's decisions can be checked without a window.
+
+type Terminal = {
+	address: string;
+	foreground: { pid: number; argv: string[] };
+	status: { state: string };
+};
+type Call = [string, ...unknown[]];
+
+const state = {
+	calls: [] as Call[],
+	focused: null as { pane: string | null; terminal: string | null } | null,
+	focusedAfter: null as { pane: string | null } | null,
+	terminals: [] as Terminal[],
+	engine: {} as Record<string, unknown>,
+	failStart: new Set<string>(),
+	enginePathFile: null as string | null,
+	checking: false,
+	props: { overlay: "ov1" } as Record<string, unknown>,
+	focusReads: 0,
+};
+
+const chain: unknown = new Proxy(() => chain, {
+	get: () => chain,
+	apply: () => chain,
+});
+
+mock.module("gpui-kit", () => ({
+	View: class {},
+	div: () => chain,
+}));
+mock.module("gpui-base", () => ({ v_flex: () => chain, h_flex: () => chain }));
+mock.module("herdr", () => ({
+	appHome: () => "/app",
+	home: () => "/home/user",
+	checking: () => state.checking,
+	props: () => state.props,
+	theme: () => new Proxy({}, { get: () => "#000000" }),
+	focused: () => {
+		state.focusReads += 1;
+		// The first read starts the fork; the later one is the recheck.
+		return state.focusReads === 1
+			? state.focused
+			: (state.focusedAfter ?? state.focused);
+	},
+	readTextFile: async (path: string) => {
+		state.calls.push(["readTextFile", path]);
+		return state.enginePathFile;
+	},
+	hc: async (args: string[]) => {
+		state.calls.push(["hc", ...args]);
+		const terminal = state.terminals.shift();
+		return { code: 0, stdout: JSON.stringify(terminal), stderr: "" };
+	},
+	exec: async (command: string, args: string[]) => {
+		state.calls.push(["exec", command, ...args]);
+		if (state.failStart.has(command)) throw new Error("cannot start");
+		return { code: 0, stdout: JSON.stringify(state.engine), stderr: "" };
+	},
+	run: (name: string, args: unknown) => state.calls.push(["run", name, args]),
+	openOverlay: (spec: unknown) => state.calls.push(["openOverlay", spec]),
+	closeOverlay: (id: string) => state.calls.push(["closeOverlay", id]),
+}));
+
+const { default: PanelFork } = await import(
+	"../herdr-app/mods/panel-fork/main.js"
+);
+
+const terminal = (stateName = "idle", pid = 7): Terminal => ({
+	address: "t9",
+	foreground: { pid, argv: ["claude", "--model", "opus"] },
+	status: { state: stateName },
+});
+const plan = (overrides: Record<string, unknown> = {}) => ({
+	status: "ready",
+	argv: [
+		"/bin/sh",
+		"-c",
+		'cd "$0" && exec "$@"',
+		"/work",
+		"claude",
+		"--resume",
+		"SRC",
+	],
+	source: {
+		terminal: "t9",
+		pid: 7,
+		argv: ["claude", "--model", "opus"],
+		state: "idle",
+	},
+	...overrides,
+});
+
+async function start() {
+	let task: Promise<unknown> = Promise.resolve();
+	const view = new (
+		PanelFork as new () => {
+			init: (props: unknown, cx: unknown) => void;
+		}
+	)();
+	view.init(
+		{},
+		{
+			spawn: (fn: (cx: unknown) => Promise<unknown>) => {
+				task = fn({ notify: () => {} });
+			},
+			notify: () => {},
+		},
+	);
+	await task;
+}
+
+const called = (name: string) => state.calls.filter((call) => call[0] === name);
+
+beforeEach(() => {
+	Object.assign(state, {
+		calls: [],
+		focused: { pane: "p1", terminal: "t9" },
+		focusedAfter: null,
+		terminals: [terminal(), terminal()],
+		engine: plan(),
+		failStart: new Set<string>(),
+		enginePathFile: null,
+		checking: false,
+		props: { overlay: "ov1" },
+		focusReads: 0,
+	});
+});
+
+describe("panel-fork mod", () => {
+	test("splits the focused pane right with the planned argv and closes itself", async () => {
+		await start();
+		expect(called("run")).toEqual([
+			[
+				"run",
+				"pane.split",
+				{
+					pane: "p1",
+					direction: "right",
+					argv: (state.engine as { argv: string[] }).argv,
+				},
+			],
+		]);
+		expect(called("closeOverlay")).toEqual([["closeOverlay", "ov1"]]);
+		expect(called("openOverlay")).toEqual([]);
+		const engine = called("exec")[0];
+		expect(engine.slice(2, 5)).toEqual([
+			"/home/user/.agents/plugins/herdr-fork-from-message/scripts/herdr_app_fork.py",
+			"plan",
+			"--snapshot-json",
+		]);
+		expect(JSON.parse(engine[5] as string).address).toBe("t9");
+	});
+
+	test("engine-path overrides the default script location", async () => {
+		state.enginePathFile = "/checkout/scripts/herdr_app_fork.py\n";
+		await start();
+		expect(called("exec")[0][2]).toBe("/checkout/scripts/herdr_app_fork.py");
+	});
+
+	test("a refusal opens a dialog with the reason and starts nothing", async () => {
+		state.engine = { status: "refused", reason: "The source must be idle" };
+		await start();
+		expect(called("run")).toEqual([]);
+		expect(called("hc").length).toBe(1);
+		expect(called("openOverlay")).toEqual([
+			[
+				"openOverlay",
+				{
+					mod: "panel-fork",
+					props: { reason: "The source must be idle" },
+					kind: "dialog",
+					width: 480,
+				},
+			],
+		]);
+	});
+
+	test("nothing focused refuses before reading any terminal", async () => {
+		state.focused = { pane: null, terminal: null };
+		await start();
+		expect(called("hc")).toEqual([]);
+		expect(called("exec")).toEqual([]);
+		expect(called("run")).toEqual([]);
+		expect(called("openOverlay").length).toBe(1);
+	});
+
+	test("a source that changed while planning is not forked", async () => {
+		for (const changed of [terminal("idle", 8), terminal("working")]) {
+			state.calls = [];
+			state.focusReads = 0;
+			state.terminals = [terminal(), changed];
+			await start();
+			expect(called("run")).toEqual([]);
+			expect(called("openOverlay").length).toBe(1);
+		}
+	});
+
+	test("done becoming idle is not a change", async () => {
+		state.terminals = [terminal("done"), terminal("idle")];
+		state.engine = plan({ source: { ...plan().source, state: "done" } });
+		await start();
+		expect(called("run").length).toBe(1);
+	});
+
+	test("moving focus to another pane while planning cancels the fork", async () => {
+		state.focusedAfter = { pane: "p2" };
+		await start();
+		expect(called("run")).toEqual([]);
+		expect(called("openOverlay").length).toBe(1);
+	});
+
+	test("falls back to the next interpreter when one cannot start", async () => {
+		state.failStart = new Set([
+			"/opt/homebrew/bin/python3",
+			"/usr/local/bin/python3",
+		]);
+		await start();
+		expect(called("exec").map((call) => call[1])).toEqual([
+			"/opt/homebrew/bin/python3",
+			"/usr/local/bin/python3",
+			"python3",
+		]);
+		expect(called("run").length).toBe(1);
+	});
+
+	test("no interpreter at all is a refusal", async () => {
+		state.failStart = new Set([
+			"/opt/homebrew/bin/python3",
+			"/usr/local/bin/python3",
+			"python3",
+			"/usr/bin/python3",
+		]);
+		await start();
+		expect(called("run")).toEqual([]);
+		expect(called("openOverlay").length).toBe(1);
+	});
+
+	test("herdr-app check never forks", async () => {
+		state.checking = true;
+		await start();
+		expect(state.calls).toEqual([]);
+	});
+
+	test("the refusal dialog renders without throwing", () => {
+		state.props = { overlay: "ov2", reason: "nope" };
+		const view = new (PanelFork as new () => { render: () => unknown })();
+		expect(() => view.render()).not.toThrow();
+		state.props = { overlay: "ov1" };
+		expect(() => view.render()).not.toThrow();
+	});
+});

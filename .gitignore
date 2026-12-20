@@ -2,3 +2,6 @@ __pycache__/
 *.py[cod]
 .DS_Store
 .venv/
+# Written by `herdr-app check` next to a mod
+herdr-app/mods/*/gpui-kit.d.ts
+herdr-app/mods/*/jsconfig.json
