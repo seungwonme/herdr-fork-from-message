@@ -101,12 +101,37 @@ class ClaudePlanTests(unittest.TestCase):
                                               "--allow-dangerously-skip-permissions"])
         self.assertNotIn("bypassPermissions", plan.command)
 
-    def test_the_newest_user_entry_wins_and_other_entry_types_are_ignored(self):
+    def test_the_entry_nearest_the_end_wins_whatever_its_type(self):
         fixture = ClaudeFixture(self)
-        fixture.write_transcript([user_entry("acceptEdits"), user_entry("plan"), mode_entry("bypassPermissions"),
-                                  {"type": "assistant", "permissionMode": "bypassPermissions"}])
+        cases = (
+            ([user_entry("acceptEdits"), user_entry("plan")], "plan"),
+            ([user_entry("bypassPermissions"), mode_entry("plan")], "plan"),
+            ([mode_entry("plan"), user_entry("acceptEdits")], "acceptEdits"),
+            ([user_entry("plan"), mode_entry("acceptEdits"), {"type": "assistant", "permissionMode": "bypassPermissions"}], "acceptEdits"),
+            ([mode_entry("bypassPermissions"), user_entry("auto"), mode_entry("auto"), mode_entry("plan")], "plan"),
+        )
+        for entries, expected in cases:
+            with self.subTest(expected=expected, entries=[(e["type"], e.get("permissionMode")) for e in entries]):
+                fixture.write_transcript(entries)
+                plan = fixture.plan()
+                self.assertEqual(plan.command[plan.command.index("--permission-mode") + 1], expected)
+
+    def test_entries_without_a_usable_mode_are_skipped(self):
+        fixture = ClaudeFixture(self)
+        fixture.write_transcript([user_entry("plan"), {"type": "permission-mode"}, {"type": "permission-mode", "permissionMode": None},
+                                  {"type": "user", "permissionMode": 3}, {"type": "summary", "permissionMode": "bypassPermissions"}])
+        self.assertEqual(fixture.plan().command[fixture.plan().command.index("--permission-mode") + 1], "plan")
+
+    def test_an_unknown_mode_on_a_permission_mode_entry_is_refused(self):
+        fixture = ClaudeFixture(self)
+        fixture.write_transcript([user_entry("plan"), mode_entry("yolo")])
+        self.assertEqual(fixture.plan().status, "refused")
+
+    def test_only_a_permission_mode_entry_is_enough(self):
+        fixture = ClaudeFixture(self, modes=())
+        fixture.write_transcript([mode_entry("auto")])
         plan = fixture.plan()
-        self.assertEqual(plan.command[plan.command.index("--permission-mode") + 1], "plan")
+        self.assertEqual(plan.command[plan.command.index("--permission-mode") + 1], "auto")
 
     def test_a_mode_without_launch_options_is_still_the_recorded_mode(self):
         plan = ClaudeFixture(self, modes=("acceptEdits",)).plan(argv=["claude", "--model", "opus"])
@@ -150,6 +175,12 @@ class ClaudePlanTests(unittest.TestCase):
                                                      "--allow-dangerously-skip-permissions"])
         narrower = fixture.plan(argv=["claude", "--permission-mode", "plan"])
         self.assertEqual(narrower.status, "refused")
+
+    def test_a_resumed_conversation_that_has_not_spoken_is_not_widened_to_its_old_bypass(self):
+        # Resumed with a narrower mode and nothing sent yet: the transcript still says bypass.
+        plan = ClaudeFixture(self, modes=("bypassPermissions",)).plan(argv=["claude", "--resume", SOURCE, "--permission-mode", "auto"])
+        self.assertEqual(plan.status, "refused")
+        self.assertEqual(plan.argv, [])
 
     def test_the_bypass_switch_is_copied_only_when_the_source_had_it(self):
         plan = ClaudeFixture(self, modes=("plan",)).plan(argv=["claude", "--permission-mode", "bypassPermissions"])

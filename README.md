@@ -136,12 +136,15 @@ permission flags. In the app the fork keeps the source conversation's permission
 of the person using it). The mode comes from what the harness recorded at the source's **last turn**,
 not from the launch arguments: a source launched with bypass and later switched to a narrower mode
 (Shift+Tab) must not fork back into bypass. Changes made after the last message are not visible, because
-neither harness records a switch until the next turn. The code is `claude_permission_flags` and
+neither harness records a switch until the next turn. This includes a resume: Claude writes no entry when it
+resumes a conversation (checked), so a resumed conversation that has not sent a message since resuming shows the
+mode of its last message. If that was bypass and the resumed process was not started with a bypass option, the
+fork is refused rather than widened. The code is `claude_permission_flags` and
 `codex_permission_flags` in `herdr_app_fork.py`. The file is read backward and stops at the newest match, and never more than the last 64 MiB.
 
 | Harness | Recorded value (newest wins) | Passed to the fork |
 | --- | --- | --- |
-| Claude Code | `permissionMode` of the newest `type: "user"` transcript entry. One of `default`, `acceptEdits`, `plan`, `auto`, `dontAsk`, `bypassPermissions`; anything else is refused | `--permission-mode <recorded>`, plus `--allow-dangerously-skip-permissions` only when it is on the source's launch arguments. No recorded entry: no `--permission-mode` (the fork uses your configured default) |
+| Claude Code | `permissionMode` of the newest `type: "user"` or `type: "permission-mode"` transcript entry, in file order. One of `default`, `acceptEdits`, `plan`, `auto`, `dontAsk`, `bypassPermissions`; anything else is refused | `--permission-mode <recorded>`, plus `--allow-dangerously-skip-permissions` only when it is on the source's launch arguments. No recorded entry: no `--permission-mode` (the fork uses your configured default) |
 | Codex | `approval_policy` and `sandbox_policy.type` of the newest `turn_context` rollout entry (`on-request`/`never`, `read-only`/`workspace-write`/`danger-full-access`; anything else is refused) | `--ask-for-approval` and `--sandbox` with those values, only when the source was launched with a permission option (otherwise the fork reads the same Codex configuration). `--dangerously-bypass-approvals-and-sandbox` only when it is on the launch arguments and the recorded policy is still `never` plus `danger-full-access`. No recorded turn: nothing |
 
 A recorded `bypassPermissions` is passed on only if the source was launched with `--allow-dangerously-skip-permissions`

@@ -236,7 +236,10 @@ class BackwardLines:
 
 
 def claude_recorded_mode(transcript: Path | str) -> str | None:
-    """The permission mode on the newest `user` entry of the transcript, or None when none records it."""
+    """The permission mode on the newest `permissionMode` entry of the transcript, or None.
+
+    The file is append-only, so the entry nearest the end, in file order, is the newest. Two entry
+    types carry the field: `user` (each message) and `permission-mode` (written between them)."""
     lines = BackwardLines(transcript)
     for line in lines:
         if b'"permissionMode"' not in line:
@@ -245,7 +248,8 @@ def claude_recorded_mode(transcript: Path | str) -> str | None:
             record = json.loads(line)
         except ValueError:
             continue
-        if isinstance(record, dict) and record.get("type") == "user" and isinstance(record.get("permissionMode"), str):
+        if (isinstance(record, dict) and record.get("type") in ("user", "permission-mode")
+                and isinstance(record.get("permissionMode"), str)):
             mode = record["permissionMode"]
             if mode not in CLAUDE_MODES:
                 raise Refused(f"The source's recorded permission mode ({mode[:40]}) is not one this fork knows. Nothing was started")
@@ -265,7 +269,7 @@ def claude_permission_flags(argv: Sequence[str], recorded: str | None, *, read_o
     if recorded == "bypassPermissions" and not (switches or declared.get("--permission-mode") == "bypassPermissions"):
         raise Refused("The source's transcript records bypassPermissions, but it was not launched with a bypass option, "
                       "so that mode cannot be verified. Nothing was started")
-    return ["--permission-mode", recorded, *switches], f"permission mode {recorded}, as the source's last message recorded it"
+    return ["--permission-mode", recorded, *switches], f"permission mode {recorded}, as the source's transcript last recorded it"
 
 
 def codex_recorded_policy(rollout: Path | str) -> tuple[str, str] | None:
