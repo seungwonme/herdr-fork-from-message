@@ -127,11 +127,25 @@ The app has no folder argument for `pane.split`, so the command is wrapped as
 `/bin/sh -c 'cd "$0" && exec "$@"' <folder> <agent command>`.
 
 Native commands. Claude: `claude --resume SOURCE_ID --fork-session --model ... --session-id NEW_ID`.
-Codex: `codex --no-daemon fork SOURCE_ID --model ... --profile ...`. Only the engine's
+Codex: `codex --no-daemon fork SOURCE_ID --model ... --profile ...`. The engine's
 allowlisted launch options are copied (see "Native launches"): `--model`/`--effort` for Claude,
-`--model`/`--profile` for Codex. Permission flags such as `--permission-mode` or `--sandbox`
-are not relayed, so a fork starts with the harness's own default permissions. `--no-daemon` is
-always added to Codex, as the app starts it.
+`--model`/`--profile` for Codex. `--no-daemon` is always added to Codex, as the app starts it.
+
+**App-only difference: permission options are copied.** The TUI engine never relays permission
+flags. In the app the fork keeps the source conversation's permission mode (a design choice of the
+person using it), so these options, read from the source's live foreground argv and only when
+present, are added by an app-only allowlist in `herdr_app_fork.py` (`permission_flags`):
+
+| Harness | Copied from the source |
+| --- | --- |
+| Claude Code | `--permission-mode <value>` (also `--permission-mode=<value>`), `--allow-dangerously-skip-permissions` |
+| Codex | `--sandbox`/`-s <value>`, `--ask-for-approval`/`-a <value>`, `--dangerously-bypass-approvals-and-sandbox` |
+
+A source without these options forks without them. A listed option with a missing or malformed value
+is refused before any pane exists, because dropping it would silently change the permission mode.
+Prompts, credentials, `--resume`/`--continue`/`--session-id` values and every unknown flag are never
+copied, and an option's value is never read as a flag. A read-only fork would not inherit them (the
+app does not expose read-only mode). The TUI plugin's `safe_launch_flags` contract is unchanged.
 
 Why the key opens an overlay. `mod.open:panel-fork` opens the mod as an invisible 1x1
 frameless window overlay (`mod.json`), the mod forks, and it closes itself. That works with

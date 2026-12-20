@@ -34,7 +34,7 @@ import sys
 from typing import Any, Callable, Mapping, Sequence
 import uuid
 
-from agent_contracts import AGENTS, UNAVAILABLE, ContractError, fork_launch
+from agent_contracts import AGENTS, OMITTED_VALUE_FLAGS, UNAVAILABLE, VALUE_FLAGS, ContractError, fork_launch
 from harness_identity import ForegroundNotReady, entrypoint_argv, select_process
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -66,6 +66,12 @@ class Plan:
     child_session_id: str | None = None
     source: dict[str, Any] = field(default_factory=dict)
     note: str = ""
+
+
+def permission_note(agent: str, process: Mapping[str, Any]) -> str:
+    copied = permission_flags(agent, entrypoint_argv(dict(process)))
+    shown = f"permission options copied from the source: {' '.join(copied)}" if copied else "no permission options on the source"
+    return f"{shown}; shared checkout"
 
 
 def refused(reason: str, **extra: Any) -> Plan:
@@ -142,6 +148,62 @@ def require_directory(path: Any, what: str) -> str:
     return path
 
 
+# --- Permission options (app only) -----------------------------------------
+#
+# The TUI engine drops permission flags on purpose (`safe_launch_flags`). In the app the person chose
+# to keep the source conversation's permission mode in its fork, so these exact options, and nothing
+# else, are copied from the source's live foreground argv. This is the one place to change that.
+PERMISSION_VALUE_FLAGS = {
+    "claude": {"--permission-mode": "--permission-mode"},
+    "codex": {"--sandbox": "--sandbox", "-s": "--sandbox",
+              "--ask-for-approval": "--ask-for-approval", "-a": "--ask-for-approval"},
+}
+PERMISSION_BARE_FLAGS = {
+    "claude": ("--allow-dangerously-skip-permissions",),
+    "codex": ("--dangerously-bypass-approvals-and-sandbox",),
+}
+PERMISSION_VALUE_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
+
+
+def permission_flags(agent: str, argv: Sequence[str], *, read_only: bool = False) -> list[str]:
+    """The source's permission options, as canonical `--flag value` pairs and bare flags.
+
+    A read-only fork never inherits them. Prompts, credentials, session selectors and unknown
+    flags are not copied. A listed option with a missing or malformed value is refused, because
+    silently dropping it would start the fork in a different permission mode than the source."""
+    if read_only or agent not in PERMISSION_VALUE_FLAGS:
+        return []
+    values = PERMISSION_VALUE_FLAGS[agent]
+    bare = PERMISSION_BARE_FLAGS[agent]
+    found: dict[str, str] = {}
+    switches: list[str] = []
+    index = 1
+    while index < len(argv):
+        item = argv[index]
+        if item == "--":
+            break
+        flag, separator, inline = item.partition("=")
+        if flag in values:
+            if separator:
+                value = inline
+            elif index + 1 < len(argv):
+                index += 1
+                value = argv[index]
+            else:
+                value = ""
+            if not PERMISSION_VALUE_RE.fullmatch(value):
+                raise Refused(f"Cannot copy the source's {values[flag]}: its value is missing or malformed. Nothing was started")
+            found[values[flag]] = value
+        elif item in bare:
+            if item not in switches:
+                switches.append(item)
+        elif (flag in VALUE_FLAGS[agent] or flag in OMITTED_VALUE_FLAGS) and not separator:
+            # The value of another option (a prompt, a model name) must not be read as a flag.
+            index += 1
+        index += 1
+    return [part for name, value in found.items() for part in (name, value)] + switches
+
+
 # --- Claude Code -----------------------------------------------------------
 
 def claude_config_dir(env: Mapping[str, str]) -> Path:
@@ -206,7 +268,7 @@ def plan_claude(process: Mapping[str, Any], env: Mapping[str, str], start_time: 
     launch = fork_launch("claude", session_id, entrypoint_argv(dict(process)), {}, read_only=False,
                          bridge=ROOT / "scripts/runtime_bridge.ts", omp_overlay=ROOT / "scripts/read-only-omp.yml")
     child_id = str(uuid.uuid4())
-    command = [*launch.argv, "--session-id", child_id]
+    command = [*launch.argv, *permission_flags("claude", entrypoint_argv(dict(process))), "--session-id", child_id]
     # The session file is the only identity source: confirm it did not change while planning.
     again = read_claude_session(config, process["pid"], start_time)
     if again["sessionId"] != session_id or again["cwd"] != cwd:
@@ -308,7 +370,7 @@ def plan_codex(process: Mapping[str, Any], env: Mapping[str, str], list_paths: C
         return None, cwd, ["codex", "--no-daemon", "fork"], True
     launch = fork_launch("codex", thread, entrypoint_argv(dict(process)), {}, read_only=False,
                          bridge=ROOT / "scripts/runtime_bridge.ts", omp_overlay=ROOT / "scripts/read-only-omp.yml")
-    command = ["codex", "--no-daemon", *launch.argv[1:]]
+    command = ["codex", "--no-daemon", *launch.argv[1:], *permission_flags("codex", entrypoint_argv(dict(process)))]
     # The held files are the only identity source: confirm them again after building the command.
     if live_codex_thread(list_paths(process["pid"]), env)[0] != thread:
         raise Refused("The Codex conversation changed while planning the fork")
@@ -332,13 +394,13 @@ def plan_fork(raw: Any, env: Mapping[str, str] | None = None, *,
         if agent == "claude":
             source_id, child_id, cwd, command = plan_claude(process, environment, start_time)
             return Plan("ready", agent, launch_in(cwd, command), command, cwd, None, source_id, child_id, source,
-                        "native permissions; shared checkout")
+                        permission_note(agent, process))
         source_id, cwd, command, picker = plan_codex(process, environment, list_paths)
         if picker:
             return Plan("awaiting_selection", agent, launch_in(cwd, command), command, cwd, None, None, None, source,
                         "no live Codex conversation was proven; choose the source in Codex's fork picker")
         return Plan("ready", agent, launch_in(cwd, command), command, cwd, None, source_id, None, source,
-                    "native permissions; shared checkout")
+                    permission_note(agent, process))
     except (Refused, ContractError) as exc:
         return refused(str(exc), agent=agent, source=source)
 
