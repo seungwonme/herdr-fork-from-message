@@ -1,0 +1,384 @@
+#!/usr/bin/env python3
+"""Plan a native Panel Fork for one terminal of the Herdr desktop app.
+
+The desktop app has no plugin API, pane context or `HERDR_*` environment. A mod
+asks `hc get <terminal> --json` for the source terminal and passes that JSON
+here. This module answers with a plan: refuse, or the exact command and working
+directory for the new pane. It never creates a pane and never sends input.
+
+Session identity comes only from files the harness itself keeps for its live
+process, never from the launch arguments (they are stale after `/clear`,
+`/resume` and account copies):
+
+* Claude Code writes `<config>/sessions/<pid>.json` for each interactive process.
+* Codex holds `<codex home>/thread-writer-locks/<thread>.lock` open for every
+  thread the process owns. After `/new` or `/resume` the earlier thread's lock
+  stays held for minutes, so exactly one root thread must be held; otherwise the
+  live thread is not provable.
+
+Every other harness needs an identity that only the Herdr TUI integration or the
+plugin's owner bridge provides, so it is refused before any pane exists.
+"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+from typing import Any, Callable, Mapping, Sequence
+import uuid
+
+from agent_contracts import AGENTS, UNAVAILABLE, ContractError, fork_launch
+from harness_identity import ForegroundNotReady, entrypoint_argv, select_process
+
+ROOT = Path(__file__).resolve().parents[1]
+APP_AGENTS = ("claude", "codex")
+# What the app reports in `status.app`. It is only a hint; the foreground argv decides.
+REPORTED_AGENT = {"claude-code": "claude", "claude": "claude", "codex": "codex"}
+IDLE_STATES = ("idle", "done")
+LSOF = "/usr/sbin/lsof"
+UUID_RE = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+LOCK_RE = re.compile(rf"^(?P<home>/.+)/thread-writer-locks/(?P<id>{UUID_RE})\.lock$")
+ROLLOUT_RE = re.compile(
+    rf"^(?P<home>/.+)/sessions/(?:.+/)?rollout-\d{{4}}-\d{{2}}-\d{{2}}T\d{{2}}-\d{{2}}-\d{{2}}-(?P<id>{UUID_RE})(?:_{UUID_RE})?\.jsonl$")
+HEADER_LIMIT = 1 << 20
+
+
+class Refused(Exception):
+    """The fork cannot be planned safely. The message is shown to the person."""
+
+
+@dataclass(frozen=True)
+class Plan:
+    status: str  # ready | awaiting_selection | refused
+    agent: str | None = None
+    argv: list[str] = field(default_factory=list)
+    command: list[str] = field(default_factory=list)
+    cwd: str | None = None
+    reason: str | None = None
+    source_session_id: str | None = None
+    child_session_id: str | None = None
+    source: dict[str, Any] = field(default_factory=dict)
+    note: str = ""
+
+
+def refused(reason: str, **extra: Any) -> Plan:
+    return Plan(status="refused", reason=reason, **extra)
+
+
+def launch_in(cwd: str, command: Sequence[str]) -> list[str]:
+    """`pane.split` has no folder argument, so start the command from the source folder."""
+    return ["/bin/sh", "-c", 'cd "$0" && exec "$@"', cwd, *command]
+
+
+def canonical_uuid(value: Any) -> str:
+    try:
+        parsed = uuid.UUID(value)
+    except (ValueError, AttributeError, TypeError):
+        raise Refused("The harness reported a session ID that is not a UUID") from None
+    if str(parsed) != str(value).lower():
+        raise Refused("The harness reported a noncanonical session ID")
+    return str(parsed)
+
+
+def source_summary(address: str, process: Mapping[str, Any], state: Any) -> dict[str, Any]:
+    return {"terminal": address, "pid": process.get("pid"), "argv": process.get("argv"), "state": state}
+
+
+def read_snapshot(raw: Any) -> tuple[str, dict[str, Any], dict[str, Any], Any]:
+    """Validate the `hc get --json` object and return address, terminal, process, state."""
+    if not isinstance(raw, dict):
+        raise Refused("Terminal description is not an object")
+    address = raw.get("address")
+    if not isinstance(address, str) or not re.fullmatch(r"t[0-9a-z]+", address):
+        raise Refused("Only terminals on this computer can be forked (remote machines are not supported)")
+    if raw.get("state") != "live":
+        raise Refused("The terminal is not running")
+    process = raw.get("foreground")
+    if not isinstance(process, dict) or type(process.get("pid")) is not int or process["pid"] <= 1:
+        raise Refused("The terminal has no foreground process to identify")
+    argv = process.get("argv")
+    if not isinstance(argv, list) or not argv or not all(isinstance(item, str) for item in argv):
+        raise Refused("The foreground process has no verifiable argv")
+    status = raw.get("status") if isinstance(raw.get("status"), dict) else {}
+    return address, raw, process, status
+
+
+def identify(process: Mapping[str, Any], status: Mapping[str, Any]) -> str:
+    hint = REPORTED_AGENT.get(status.get("app")) if isinstance(status.get("app"), str) else None
+    try:
+        product, _ = select_process([process], hint)
+    except ForegroundNotReady:
+        raise Refused("The focused pane is not running Claude Code or Codex") from None
+    except ContractError:
+        raise Refused("The focused pane's foreground process could not be identified as exactly one agent") from None
+    return product
+
+
+def require_supported(product: str) -> None:
+    if product in UNAVAILABLE:
+        raise Refused(f"Automatic {AGENTS[product]} fork unavailable: {UNAVAILABLE[product]}. Source was not resumed or changed")
+    if product not in APP_AGENTS:
+        raise Refused(
+            f"{AGENTS.get(product, product)} cannot be forked from the Herdr app: its fork needs a trusted session ID "
+            "that only the Herdr TUI integration or the plugin's owner bridge reports. Nothing was started")
+
+
+def require_idle(state: Any) -> None:
+    if state not in IDLE_STATES:
+        shown = state if isinstance(state, str) else "not reported"
+        raise Refused(f"The source must be idle or done before forking (state: {shown}). No input was sent")
+
+
+def require_directory(path: Any, what: str) -> str:
+    if not isinstance(path, str) or not Path(path).is_absolute() or not Path(path).is_dir():
+        raise Refused(f"{what} is unavailable")
+    return path
+
+
+# --- Claude Code -----------------------------------------------------------
+
+def claude_config_dir(env: Mapping[str, str]) -> Path:
+    configured = env.get("CLAUDE_CONFIG_DIR", "").strip()
+    return Path(configured) if configured else Path.home() / ".claude"
+
+
+def claude_project_dir(cwd: str) -> str:
+    """Claude names a project folder after its working directory."""
+    return re.sub(r"[^A-Za-z0-9]", "-", cwd)
+
+
+def process_start_utc(pid: int) -> str:
+    """The process start time as Claude records it: `ps` lstart in the C locale and UTC."""
+    result = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "lstart="], capture_output=True, text=True,
+                            timeout=5, env={"LC_ALL": "C", "TZ": "UTC", "PATH": "/bin:/usr/bin"})
+    return " ".join(result.stdout.split())
+
+
+def parse_start(text: Any) -> datetime | None:
+    """Parse `ps` lstart text such as `Sun Dec 20 16:59:54 2026`; day padding does not matter."""
+    if not isinstance(text, str):
+        return None
+    try:
+        return datetime.strptime(" ".join(text.split()), "%a %b %d %H:%M:%S %Y")
+    except ValueError:
+        return None
+
+
+def read_claude_session(config: Path, pid: int, start_time: Callable[[int], str]) -> dict[str, Any]:
+    path = config / "sessions" / f"{pid}.json"
+    try:
+        with path.open(encoding="utf-8") as stream:
+            record = json.loads(stream.read(65536))
+    except (OSError, ValueError):
+        raise Refused("No live Claude session file for this process. Nothing was started") from None
+    if not isinstance(record, dict) or record.get("pid") != pid:
+        raise Refused("The Claude session file does not belong to this process")
+    if record.get("kind") != "interactive":
+        raise Refused("Only an interactive Claude session can be forked")
+    try:
+        started = start_time(pid)
+    except (OSError, subprocess.SubprocessError):
+        raise Refused("The Claude process is no longer running") from None
+    recorded = parse_start(record.get("procStart"))
+    if recorded is None or recorded != parse_start(started):
+        raise Refused("The Claude session file is stale (process start time differs)")
+    if record.get("status") != "idle":
+        raise Refused(f"Claude is not idle (session status: {record.get('status')}). No input was sent")
+    record["sessionId"] = canonical_uuid(record.get("sessionId"))
+    record["cwd"] = require_directory(record.get("cwd"), "The Claude session's working directory")
+    return record
+
+
+def plan_claude(process: Mapping[str, Any], env: Mapping[str, str], start_time: Callable[[int], str]) -> tuple[str, str, str, list[str]]:
+    config = claude_config_dir(env)
+    session = read_claude_session(config, process["pid"], start_time)
+    session_id, cwd = session["sessionId"], session["cwd"]
+    transcript = config / "projects" / claude_project_dir(cwd) / f"{session_id}.jsonl"
+    if not transcript.is_file():
+        raise Refused("This Claude conversation has no saved messages yet, so there is nothing to fork")
+    launch = fork_launch("claude", session_id, entrypoint_argv(dict(process)), {}, read_only=False,
+                         bridge=ROOT / "scripts/runtime_bridge.ts", omp_overlay=ROOT / "scripts/read-only-omp.yml")
+    child_id = str(uuid.uuid4())
+    command = [*launch.argv, "--session-id", child_id]
+    # The session file is the only identity source: confirm it did not change while planning.
+    again = read_claude_session(config, process["pid"], start_time)
+    if again["sessionId"] != session_id or again["cwd"] != cwd:
+        raise Refused("The Claude conversation changed while planning the fork")
+    return session_id, child_id, cwd, command
+
+
+# --- Codex -----------------------------------------------------------------
+
+def lsof_paths(pid: int) -> list[str]:
+    """Absolute paths of the files a process holds open, from lsof's field output."""
+    try:
+        result = subprocess.run([LSOF, "-p", str(pid), "-Fn", "-a", "-d", "0-9999"],
+                                capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        raise Refused("Cannot list the files held by the Codex process (lsof failed)") from None
+    if result.returncode not in (0, 1):
+        raise Refused("Cannot list the files held by the Codex process (lsof failed)")
+    return [line[1:] for line in result.stdout.splitlines() if line.startswith("n/")]
+
+
+def rollout_header(path: str) -> dict[str, Any]:
+    try:
+        with open(path, encoding="utf-8") as stream:
+            line = stream.readline(HEADER_LIMIT)
+        record = json.loads(line)
+    except (OSError, ValueError):
+        raise Refused("A Codex conversation file held by the process cannot be read") from None
+    payload = record.get("payload") if isinstance(record, dict) and record.get("type") == "session_meta" else None
+    if not isinstance(payload, dict):
+        raise Refused("A Codex conversation file held by the process has no session header")
+    return payload
+
+
+def codex_home(env: Mapping[str, str]) -> Path:
+    configured = env.get("CODEX_HOME", "").strip()
+    return Path(configured) if configured else Path.home() / ".codex"
+
+
+def held_codex_threads(paths: Sequence[str]) -> tuple[dict[str, str], dict[str, str]]:
+    """Return ({thread: codex home} for locks, {thread: rollout path}) among held files."""
+    locks: dict[str, str] = {}
+    rollouts: dict[str, str] = {}
+    for path in paths:
+        lock = LOCK_RE.match(path)
+        if lock:
+            locks[lock["id"].lower()] = lock["home"]
+            continue
+        rollout = ROLLOUT_RE.match(path)
+        if rollout:
+            rollouts[rollout["id"].lower()] = path
+    return locks, rollouts
+
+
+def live_codex_thread(paths: Sequence[str], env: Mapping[str, str]) -> tuple[str | None, int]:
+    """The one root thread the process owns, and how many root threads it holds.
+
+    The thread is None unless exactly one is held, because `/new` and `/resume` leave the
+    earlier thread's lock held for a while and nothing says which one is live."""
+    locks, rollouts = held_codex_threads(paths)
+    roots: list[str] = []
+    for thread, home in locks.items():
+        rollout = rollouts.get(thread)
+        if rollout is not None:
+            header = rollout_header(rollout)
+            if str(header.get("id", "")).lower() != thread:
+                raise Refused("A Codex conversation file does not match its thread lock")
+            if header.get("thread_source") == "subagent":
+                continue
+        roots.append(thread)
+    if len(roots) != 1:
+        return None, len(roots)
+    thread = roots[0]
+    if Path(locks[thread]).resolve() != codex_home(env).resolve():
+        raise Refused("The Codex process uses a different CODEX_HOME than the new pane would; the fork would not find the conversation")
+    if thread not in rollouts:
+        raise Refused("This Codex conversation has no saved messages yet, so there is nothing to fork")
+    return thread, 1
+
+
+def codex_options(process: Mapping[str, Any]) -> list[str]:
+    """Launch arguments without Herdr's own `--no-daemon`; empty means a plain `codex`."""
+    argv = entrypoint_argv(dict(process))
+    return [item for item in argv[1:] if item != "--no-daemon"]
+
+
+def plan_codex(process: Mapping[str, Any], env: Mapping[str, str], list_paths: Callable[[int], list[str]]) -> tuple[str | None, str, list[str], bool]:
+    """Return (source id, cwd, command, picker). The app starts Codex with --no-daemon, so the fork does too."""
+    cwd = require_directory(process.get("cwd"), "The Codex working directory")
+    thread, held = live_codex_thread(list_paths(process["pid"]), env)
+    if thread is None:
+        if codex_options(process):
+            if held:
+                raise Refused("This Codex process holds several conversations (after /new, /resume or sub-agents), so which one "
+                              "is live cannot be proven. Nothing was started")
+            raise Refused("No Codex conversation is held by this process (a shared Codex daemon owns it), so its live "
+                          "conversation cannot be proven. Nothing was started")
+        # A plain codex has no launch arguments to lose: the native picker lets the person choose.
+        return None, cwd, ["codex", "--no-daemon", "fork"], True
+    launch = fork_launch("codex", thread, entrypoint_argv(dict(process)), {}, read_only=False,
+                         bridge=ROOT / "scripts/runtime_bridge.ts", omp_overlay=ROOT / "scripts/read-only-omp.yml")
+    command = ["codex", "--no-daemon", *launch.argv[1:]]
+    # The held files are the only identity source: confirm them again after building the command.
+    if live_codex_thread(list_paths(process["pid"]), env)[0] != thread:
+        raise Refused("The Codex conversation changed while planning the fork")
+    return thread, cwd, command, False
+
+
+# --- Entry points ----------------------------------------------------------
+
+def plan_fork(raw: Any, env: Mapping[str, str] | None = None, *,
+              start_time: Callable[[int], str] = process_start_utc,
+              list_paths: Callable[[int], list[str]] = lsof_paths) -> Plan:
+    environment = os.environ if env is None else env
+    source: dict[str, Any] = {}
+    agent: str | None = None
+    try:
+        address, terminal, process, status = read_snapshot(raw)
+        source = source_summary(address, process, status.get("state"))
+        agent = identify(process, status)
+        require_supported(agent)
+        require_idle(status.get("state"))
+        if agent == "claude":
+            source_id, child_id, cwd, command = plan_claude(process, environment, start_time)
+            return Plan("ready", agent, launch_in(cwd, command), command, cwd, None, source_id, child_id, source,
+                        "native permissions; shared checkout")
+        source_id, cwd, command, picker = plan_codex(process, environment, list_paths)
+        if picker:
+            return Plan("awaiting_selection", agent, launch_in(cwd, command), command, cwd, None, None, None, source,
+                        "no live Codex conversation was proven; choose the source in Codex's fork picker")
+        return Plan("ready", agent, launch_in(cwd, command), command, cwd, None, source_id, None, source,
+                    "native permissions; shared checkout")
+    except (Refused, ContractError) as exc:
+        return refused(str(exc), agent=agent, source=source)
+
+
+def hc_executable(env: Mapping[str, str]) -> str:
+    for candidate in (env.get("HC_BIN"), shutil.which("hc"), str(Path.home() / ".local/bin/hc")):
+        if candidate and Path(candidate).is_file():
+            return candidate
+    raise Refused("hc was not found")
+
+
+def fetch_snapshot(address: str, env: Mapping[str, str]) -> Any:
+    try:
+        result = subprocess.run([hc_executable(env), "get", address, "--json"], capture_output=True, text=True,
+                                check=True, timeout=15)
+        return json.loads(result.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise Refused(f"Cannot read terminal {address} from herdr-core") from None
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Plan a native Panel Fork for a Herdr desktop-app terminal")
+    parser.add_argument("command", choices=("plan",))
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--snapshot-json", help="the source terminal as printed by `hc get <terminal> --json`")
+    group.add_argument("--terminal", help="read the terminal with hc (uses this process's HC_SESSION)")
+    args = parser.parse_args(argv)
+    if sys.version_info < (3, 10):
+        plan = refused("Panel Fork needs Python 3.10 or newer; install one and point the mod at it")
+    else:
+        try:
+            raw = json.loads(args.snapshot_json) if args.snapshot_json else fetch_snapshot(args.terminal, os.environ)
+            plan = plan_fork(raw)
+        except Refused as exc:
+            plan = refused(str(exc))
+        except ValueError:
+            plan = refused("The terminal description is not valid JSON")
+    print(json.dumps(asdict(plan), ensure_ascii=False, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
