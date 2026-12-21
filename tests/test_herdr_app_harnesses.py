@@ -84,6 +84,8 @@ class ProgramTests(unittest.TestCase):
             (["/home/u/.local/bin/grok"], grok, "grok"),
             (["/opt/homebrew/bin/cursor-agent", "--use-system-ca", index, "--resume", SOURCE], cursor, "cursor"),
             ([agy, "--dangerously-skip-permissions"], agy, "agy"),
+            ([agy], agy + ".1797857029434842000.old", "agy"),  # the program updated itself while the pane ran
+            ([agy], agy + ".bak", None),
             (["/opt/homebrew/bin/cursor-agent"], cursor, None),  # a node under cursor-cli without its script is not proof
             (["/bin/zsh"], "/bin/zsh", None),
             (["/home/u/.local/bin/grok"], "/usr/local/bin/other-agent-host", None),

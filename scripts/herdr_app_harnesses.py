@@ -65,7 +65,8 @@ def program_product(process: Mapping[str, Any], executable_of: Callable[[int], s
     argv = [item for item in process.get("argv", []) if isinstance(item, str)]
     if program.name.startswith("agent-host") and "grok" in lowered:
         return "grok"
-    if program.name == "antigravity" and "antigravity" in str(program.parent).lower():
+    # Antigravity updates itself in place: the running file is renamed `antigravity.<stamp>.old` and a new one takes its path.
+    if re.fullmatch(r"antigravity(\.\d+\.old)?", program.name) and "antigravity" in str(program.parent).lower():
         return "agy"
     if (program.name in ("node", "cursor-agent") and ("cursor-cli" in lowered or "cursor-agent" in lowered)
             and any(item.endswith("index.js") and ("cursor-cli" in item or "cursor-agent" in item) for item in argv)):
