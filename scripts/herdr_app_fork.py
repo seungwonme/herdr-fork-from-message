@@ -1,0 +1,619 @@
+#!/usr/bin/env python3
+"""Plan a native Panel Fork for one terminal of the Herdr desktop app.
+
+The desktop app has no plugin API, pane context or `HERDR_*` environment. A mod
+asks `hc get <terminal> --json` for the source terminal and passes that JSON
+here. This module answers with a plan: refuse, or the exact command and working
+directory for the new pane. It never creates a pane and never sends input.
+
+Session identity comes only from files the harness itself keeps for its live
+process, never from the launch arguments (they are stale after `/clear`,
+`/resume` and account copies):
+
+* Claude Code writes `<config>/sessions/<pid>.json` for each interactive process.
+* Codex holds `<codex home>/thread-writer-locks/<thread>.lock` open for every
+  thread the process owns. After `/new` or `/resume` the earlier thread's lock
+  stays held for minutes, so exactly one root thread must be held; otherwise the
+  live thread is not provable.
+
+Every other harness needs an identity that only the Herdr TUI integration or the
+plugin's owner bridge provides, so it is refused before any pane exists.
+"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+from typing import Any, Callable, Mapping, Sequence
+import uuid
+
+from agent_contracts import AGENTS, OMITTED_VALUE_FLAGS, UNAVAILABLE, VALUE_FLAGS, ContractError, fork_launch
+from harness_identity import ForegroundNotReady, entrypoint_argv, select_process
+
+ROOT = Path(__file__).resolve().parents[1]
+APP_AGENTS = ("claude", "codex")
+# What the app reports in `status.app`. It is only a hint; the foreground argv decides.
+REPORTED_AGENT = {"claude-code": "claude", "claude": "claude", "codex": "codex"}
+IDLE_STATES = ("idle", "done")
+LSOF = "/usr/sbin/lsof"
+UUID_RE = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+LOCK_RE = re.compile(rf"^(?P<home>/.+)/thread-writer-locks/(?P<id>{UUID_RE})\.lock$")
+ROLLOUT_RE = re.compile(
+    rf"^(?P<home>/.+)/sessions/(?:.+/)?rollout-\d{{4}}-\d{{2}}-\d{{2}}T\d{{2}}-\d{{2}}-\d{{2}}-(?P<id>{UUID_RE})(?:_{UUID_RE})?\.jsonl$")
+HEADER_LIMIT = 1 << 20
+
+
+class Refused(Exception):
+    """The fork cannot be planned safely. The message is shown to the person."""
+
+
+@dataclass(frozen=True)
+class Plan:
+    status: str  # ready | awaiting_selection | refused
+    agent: str | None = None
+    argv: list[str] = field(default_factory=list)
+    command: list[str] = field(default_factory=list)
+    cwd: str | None = None
+    reason: str | None = None
+    source_session_id: str | None = None
+    child_session_id: str | None = None
+    source: dict[str, Any] = field(default_factory=dict)
+    note: str = ""
+
+
+def refused(reason: str, **extra: Any) -> Plan:
+    return Plan(status="refused", reason=reason, **extra)
+
+
+def launch_in(cwd: str, command: Sequence[str]) -> list[str]:
+    """`pane.split` has no folder argument, so start the command from the source folder."""
+    return ["/bin/sh", "-c", 'cd "$0" && exec "$@"', cwd, *command]
+
+
+def canonical_uuid(value: Any) -> str:
+    try:
+        parsed = uuid.UUID(value)
+    except (ValueError, AttributeError, TypeError):
+        raise Refused("The harness reported a session ID that is not a UUID") from None
+    if str(parsed) != str(value).lower():
+        raise Refused("The harness reported a noncanonical session ID")
+    return str(parsed)
+
+
+def source_summary(address: str, process: Mapping[str, Any], state: Any) -> dict[str, Any]:
+    return {"terminal": address, "pid": process.get("pid"), "argv": process.get("argv"), "state": state}
+
+
+def read_snapshot(raw: Any) -> tuple[str, dict[str, Any], dict[str, Any], Any]:
+    """Validate the `hc get --json` object and return address, terminal, process, state."""
+    if not isinstance(raw, dict):
+        raise Refused("Terminal description is not an object")
+    address = raw.get("address")
+    if not isinstance(address, str) or not re.fullmatch(r"t[0-9a-z]+", address):
+        raise Refused("Only terminals on this computer can be forked (remote machines are not supported)")
+    if raw.get("state") != "live":
+        raise Refused("The terminal is not running")
+    process = raw.get("foreground")
+    if not isinstance(process, dict) or type(process.get("pid")) is not int or process["pid"] <= 1:
+        raise Refused("The terminal has no foreground process to identify")
+    argv = process.get("argv")
+    if not isinstance(argv, list) or not argv or not all(isinstance(item, str) for item in argv):
+        raise Refused("The foreground process has no verifiable argv")
+    status = raw.get("status") if isinstance(raw.get("status"), dict) else {}
+    return address, raw, process, status
+
+
+def identify(process: Mapping[str, Any], status: Mapping[str, Any]) -> str:
+    hint = REPORTED_AGENT.get(status.get("app")) if isinstance(status.get("app"), str) else None
+    try:
+        product, _ = select_process([process], hint)
+    except ForegroundNotReady:
+        raise Refused("The focused pane is not running Claude Code or Codex") from None
+    except ContractError:
+        raise Refused("The focused pane's foreground process could not be identified as exactly one agent") from None
+    return product
+
+
+def require_supported(product: str) -> None:
+    if product in UNAVAILABLE:
+        raise Refused(f"Automatic {AGENTS[product]} fork unavailable: {UNAVAILABLE[product]}. Source was not resumed or changed")
+    if product not in APP_AGENTS:
+        raise Refused(
+            f"{AGENTS.get(product, product)} cannot be forked from the Herdr app: its fork needs a trusted session ID "
+            "that only the Herdr TUI integration or the plugin's owner bridge reports. Nothing was started")
+
+
+def require_idle(state: Any) -> None:
+    if state not in IDLE_STATES:
+        shown = state if isinstance(state, str) else "not reported"
+        raise Refused(f"The source must be idle or done before forking (state: {shown}). No input was sent")
+
+
+def require_directory(path: Any, what: str) -> str:
+    if not isinstance(path, str) or not Path(path).is_absolute() or not Path(path).is_dir():
+        raise Refused(f"{what} is unavailable")
+    return path
+
+
+# --- Permission options (app only) -----------------------------------------
+#
+# The TUI engine drops permission flags on purpose (`safe_launch_flags`). In the app the person chose
+# to keep the source conversation's *current* permission mode in its fork. The launch arguments only
+# say how the process started: the mode can have been narrowed since (Shift+Tab, /permissions), and
+# copying the launch value would widen it. So the value comes from what the harness recorded at the
+# source's last turn, and the launch arguments only decide which switches and options apply at all.
+# This is the one place to change that.
+PERMISSION_VALUE_FLAGS = {
+    "claude": {"--permission-mode": "--permission-mode"},
+    "codex": {"--sandbox": "--sandbox", "-s": "--sandbox",
+              "--ask-for-approval": "--ask-for-approval", "-a": "--ask-for-approval"},
+}
+PERMISSION_BARE_FLAGS = {
+    "claude": ("--allow-dangerously-skip-permissions",),
+    "codex": ("--dangerously-bypass-approvals-and-sandbox",),
+}
+PERMISSION_VALUE_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
+CLAUDE_MODES = ("default", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions")
+# The values `codex fork --help` accepts in 0.179.0, and the sandbox policy types it can name.
+CODEX_APPROVALS = ("on-request", "never")
+CODEX_SANDBOXES = ("read-only", "workspace-write", "danger-full-access")
+TAIL_BYTES = 64 << 20
+
+
+def declared_permission_options(agent: str, argv: Sequence[str]) -> tuple[dict[str, str], list[str]]:
+    """The permission options the source was launched with: ({--flag: value}, [bare flags]).
+
+    Prompts, credentials, session selectors and unknown flags are ignored, and an option's value is
+    never read as a flag. A listed option with a missing or malformed value is refused: ignoring it
+    would hide which permission options the source actually had."""
+    values = PERMISSION_VALUE_FLAGS[agent]
+    bare = PERMISSION_BARE_FLAGS[agent]
+    found: dict[str, str] = {}
+    switches: list[str] = []
+    index = 1
+    while index < len(argv):
+        item = argv[index]
+        if item == "--":
+            break
+        flag, separator, inline = item.partition("=")
+        if flag in values:
+            if separator:
+                value = inline
+            elif index + 1 < len(argv):
+                index += 1
+                value = argv[index]
+            else:
+                value = ""
+            if not PERMISSION_VALUE_RE.fullmatch(value):
+                raise Refused(f"Cannot read the source's {values[flag]}: its value is missing or malformed. Nothing was started")
+            found[values[flag]] = value
+        elif item in bare:
+            if item not in switches:
+                switches.append(item)
+        elif (flag in VALUE_FLAGS[agent] or flag in OMITTED_VALUE_FLAGS) and not separator:
+            # The value of another option (a prompt, a model name) must not be read as a flag.
+            index += 1
+        index += 1
+    return found, switches
+
+
+class BackwardLines:
+    """Lines of a file, newest first, read backward in 1 MiB chunks and at most `limit` bytes in all.
+
+    Transcripts and rollouts can be hundreds of megabytes and a long agent run can put tens of megabytes
+    of tool output after the last message, so the scan stops as soon as the caller does. After the loop,
+    `complete` says whether the start of the file was reached (false: older lines were not looked at)."""
+    CHUNK = 1 << 20
+
+    def __init__(self, path: Path | str, limit: int | None = None):
+        self.path, self.limit, self.complete = path, limit or TAIL_BYTES, False
+
+    def __iter__(self):
+        try:
+            with open(self.path, "rb") as stream:
+                position = stream.seek(0, os.SEEK_END)
+                budget, carry = self.limit, b""
+                while position > 0 and budget > 0:
+                    step = min(self.CHUNK, position, budget)
+                    position -= step
+                    budget -= step
+                    stream.seek(position)
+                    parts = (stream.read(step) + carry).split(b"\n")
+                    carry = parts[0]  # whole only once the start of the file is reached
+                    yield from reversed(parts[1:])
+                if position == 0:
+                    yield carry
+                    self.complete = True
+        except OSError:
+            raise Refused("The source conversation's recorded permissions cannot be read") from None
+
+
+def parse_timestamp(value: Any) -> datetime | None:
+    """A transcript timestamp such as `2026-12-20T18:03:43.159Z` as naive UTC, or None.
+
+    A value without a UTC offset is not trusted: guessing its zone could put an old entry after the start."""
+    if not isinstance(value, str):
+        return None
+    try:
+        stamp = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
+    except ValueError:
+        return None
+    if stamp.tzinfo is None:
+        return None
+    return stamp.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def claude_recorded_mode(transcript: Path | str, started: datetime) -> tuple[str | None, bool | None]:
+    """(mode, written since the process start) for the newest `permissionMode` entry of the transcript.
+
+    The file is append-only, so the entry nearest the end, in file order, is the newest. Two entry types
+    carry the field: `user` (each message, with a timestamp) and `permission-mode` (written in a block
+    around each turn, with no timestamp). The mode is None when no entry carries one.
+
+    The second value says whether this process wrote that entry, because a process that was resumed
+    (`claude --resume`) has written nothing until its first message and the entry is an earlier process's,
+    possibly in a wider mode than the one it was resumed with. Slash commands do write timestamped entries
+    without a mode entry, so "something was written since the start" is not enough. The entry's own timestamp
+    decides; without one, the nearest timestamped entry before it is a lower bound of its write time. It is
+    None when that cannot be told: the timestamp is missing or unreadable, or the scan ended first.
+    `started` has the one-second resolution of `ps`."""
+    # Known limit (README): "after the start" is not "by this process". `/resume` inside a running process, or a
+    # conversation open in two processes, can yield another process's mode; the transcript cannot tell them apart.
+    lines = BackwardLines(transcript)
+    mode: str | None = None
+    for line in lines:
+        wants_mode = mode is None and b'"permissionMode"' in line
+        if not wants_mode and (mode is None or b'"timestamp"' not in line):
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(record, dict):
+            continue
+        if wants_mode:
+            if record.get("type") not in ("user", "permission-mode") or not isinstance(record.get("permissionMode"), str):
+                continue
+            mode = record["permissionMode"]
+        if "timestamp" in record:  # the mode entry's own, else the nearest one before it
+            stamp = parse_timestamp(record["timestamp"])
+            return mode, None if stamp is None else stamp >= started
+    if mode is None and not lines.complete:
+        raise Refused("The source's permission mode was not found in the last part of its transcript. Nothing was started")
+    return mode, None
+
+
+def claude_permission_flags(argv: Sequence[str], recorded: str | None, *, read_only: bool = False,
+                            origin: str = "recorded") -> tuple[list[str], str]:
+    """Flags and a note. The mode is the recorded one; the bypass switch only if the source had it.
+
+    `origin` says how far the transcript can be trusted: "recorded" (this process wrote it), "restarted"
+    (nothing written since this process started, so the transcript's mode belongs to an earlier process) or
+    "unknown" (timestamps missing or unreadable). Without a trustworthy record the launch `--permission-mode`
+    is the only statement of the mode, and dropping it would start the fork at the configured default,
+    which can be wider."""
+    if read_only:
+        return [], "read-only forks do not inherit permission options"
+    declared, switches = declared_permission_options("claude", argv)
+    if origin != "recorded" or recorded is None:
+        launched = declared.get("--permission-mode")
+        because = {"recorded": "its transcript records none yet",
+                   "restarted": "this Claude process has not written to the transcript since it started, so the recorded mode is an earlier process's",
+                   "unknown": "the transcript's timestamps could not be compared with the process start"}[origin]
+        if launched is None:
+            if origin == "unknown":
+                raise Refused("Cannot tell whether the transcript's permission mode is from this Claude process, and no launch "
+                              "permission mode was declared. Nothing was started")
+            return switches, f"no permission mode to copy ({because}), so the fork uses your configured default"
+        if launched not in CLAUDE_MODES:
+            raise Refused(f"The source's launch permission mode ({launched[:40]}) is not one this fork knows. Nothing was started")
+        return ["--permission-mode", launched, *switches], f"permission mode {launched} from the source's launch options, because {because}"
+    if recorded not in CLAUDE_MODES:
+        raise Refused(f"The source's recorded permission mode ({recorded[:40]}) is not one this fork knows. Nothing was started")
+    if recorded == "bypassPermissions" and not (switches or declared.get("--permission-mode") == "bypassPermissions"):
+        raise Refused("The source's transcript records bypassPermissions, but it was not launched with a bypass option, "
+                      "so that mode cannot be verified. Nothing was started")
+    return ["--permission-mode", recorded, *switches], f"permission mode {recorded}, as the source's transcript last recorded it"
+
+
+def codex_recorded_policy(rollout: Path | str) -> tuple[str, str] | None:
+    """(approval policy, sandbox type) of the newest `turn_context` of the rollout, or None."""
+    lines = BackwardLines(rollout)
+    for line in lines:
+        if b'"turn_context"' not in line:
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(record, dict) or record.get("type") != "turn_context" or not isinstance(record.get("payload"), dict):
+            continue
+        payload = record["payload"]
+        approval = payload.get("approval_policy")
+        sandbox = payload.get("sandbox_policy")
+        sandbox = sandbox.get("type") if isinstance(sandbox, dict) else None
+        if approval not in CODEX_APPROVALS or sandbox not in CODEX_SANDBOXES:
+            raise Refused("The source's recorded approval policy or sandbox is not one this fork can pass on. Nothing was started")
+        return approval, sandbox
+    if not lines.complete:
+        raise Refused("The source's permissions were not found in the last part of its conversation file. Nothing was started")
+    return None
+
+
+def codex_permission_flags(argv: Sequence[str], recorded: tuple[str, str] | None, *, read_only: bool = False) -> tuple[list[str], str]:
+    """Flags and a note. A recorded policy is always passed on, even when the source was launched without
+    permission options: it may have relied on the configuration and been narrowed in the session since
+    (/approvals), and the fork would otherwise start at the configured, possibly wider, policy."""
+    if read_only:
+        return [], "read-only forks do not inherit permission options"
+    declared, switches = declared_permission_options("codex", argv)
+    if recorded is None:
+        # No turn recorded: only the launch options say anything. They are passed on as given (never the
+        # bypass switch, which nothing can confirm); with none, the fork reads the configuration like the source did.
+        flags: list[str] = []
+        for flag, allowed in (("--ask-for-approval", CODEX_APPROVALS), ("--sandbox", CODEX_SANDBOXES)):
+            if flag in declared:
+                if declared[flag] not in allowed:
+                    raise Refused(f"The source's launch {flag} value ({declared[flag][:40]}) is not one this fork can pass on. Nothing was started")
+                flags += [flag, declared[flag]]
+        if flags:
+            return flags, "no turn is recorded in the source's conversation file, so the fork uses the permission options the source was launched with"
+        return [], "no turn is recorded in the source's conversation file and no permission option was declared, so the fork uses your configured permissions"
+    approval, sandbox = recorded
+    bypass = "--dangerously-bypass-approvals-and-sandbox"
+    if bypass in switches and approval == "never" and sandbox == "danger-full-access":
+        return [bypass], "bypass, still the source's recorded policy"
+    return ["--ask-for-approval", approval, "--sandbox", sandbox], f"approval {approval} and sandbox {sandbox}, as the source's last turn recorded them"
+
+
+# --- Claude Code -----------------------------------------------------------
+
+def claude_config_dir(env: Mapping[str, str]) -> Path:
+    configured = env.get("CLAUDE_CONFIG_DIR", "").strip()
+    return Path(configured) if configured else Path.home() / ".claude"
+
+
+def claude_project_dir(cwd: str) -> str:
+    """Claude names a project folder after its working directory."""
+    return re.sub(r"[^A-Za-z0-9]", "-", cwd)
+
+
+def process_start_utc(pid: int) -> str:
+    """The process start time as Claude records it: `ps` lstart in the C locale and UTC."""
+    result = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "lstart="], capture_output=True, text=True,
+                            timeout=5, env={"LC_ALL": "C", "TZ": "UTC", "PATH": "/bin:/usr/bin"})
+    return " ".join(result.stdout.split())
+
+
+def parse_start(text: Any) -> datetime | None:
+    """Parse `ps` lstart text such as `Sun Dec 20 16:59:54 2026`; day padding does not matter."""
+    if not isinstance(text, str):
+        return None
+    try:
+        return datetime.strptime(" ".join(text.split()), "%a %b %d %H:%M:%S %Y")
+    except ValueError:
+        return None
+
+
+def read_claude_session(config: Path, pid: int, start_time: Callable[[int], str]) -> dict[str, Any]:
+    path = config / "sessions" / f"{pid}.json"
+    try:
+        with path.open(encoding="utf-8") as stream:
+            record = json.loads(stream.read(65536))
+    except (OSError, ValueError):
+        raise Refused("No live Claude session file for this process. Nothing was started") from None
+    if not isinstance(record, dict) or record.get("pid") != pid:
+        raise Refused("The Claude session file does not belong to this process")
+    if record.get("kind") != "interactive":
+        raise Refused("Only an interactive Claude session can be forked")
+    try:
+        started = start_time(pid)
+    except (OSError, subprocess.SubprocessError):
+        raise Refused("The Claude process is no longer running") from None
+    recorded = parse_start(record.get("procStart"))
+    if recorded is None or recorded != parse_start(started):
+        raise Refused("The Claude session file is stale (process start time differs)")
+    if record.get("status") != "idle":
+        raise Refused(f"Claude is not idle (session status: {record.get('status')}). No input was sent")
+    record["sessionId"] = canonical_uuid(record.get("sessionId"))
+    record["cwd"] = require_directory(record.get("cwd"), "The Claude session's working directory")
+    return record
+
+
+def plan_claude(process: Mapping[str, Any], env: Mapping[str, str], start_time: Callable[[int], str]) -> tuple[str, str, str, list[str], str]:
+    config = claude_config_dir(env)
+    session = read_claude_session(config, process["pid"], start_time)
+    session_id, cwd = session["sessionId"], session["cwd"]
+    transcript = config / "projects" / claude_project_dir(cwd) / f"{session_id}.jsonl"
+    if not transcript.is_file():
+        raise Refused("This Claude conversation has no saved messages yet, so there is nothing to fork")
+    launch = fork_launch("claude", session_id, entrypoint_argv(dict(process)), {}, read_only=False,
+                         bridge=ROOT / "scripts/runtime_bridge.ts", omp_overlay=ROOT / "scripts/read-only-omp.yml")
+    child_id = str(uuid.uuid4())
+    argv = entrypoint_argv(dict(process))
+    # read_claude_session verified procStart against ps, so it parses.
+    recorded, written = claude_recorded_mode(transcript, parse_start(session["procStart"]))
+    origin = "recorded" if written or recorded is None else "unknown" if written is None else "restarted"
+    flags, note = claude_permission_flags(argv, recorded if origin == "recorded" else None, origin=origin)
+    command = [*launch.argv, *flags, "--session-id", child_id]
+    # The session file is the only identity source: confirm it did not change while planning.
+    again = read_claude_session(config, process["pid"], start_time)
+    if again["sessionId"] != session_id or again["cwd"] != cwd:
+        raise Refused("The Claude conversation changed while planning the fork")
+    return session_id, child_id, cwd, command, note
+
+
+# --- Codex -----------------------------------------------------------------
+
+def lsof_paths(pid: int) -> list[str]:
+    """Absolute paths of the files a process holds open, from lsof's field output."""
+    try:
+        result = subprocess.run([LSOF, "-p", str(pid), "-Fn", "-a", "-d", "0-9999"],
+                                capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        raise Refused("Cannot list the files held by the Codex process (lsof failed)") from None
+    if result.returncode not in (0, 1):
+        raise Refused("Cannot list the files held by the Codex process (lsof failed)")
+    return [line[1:] for line in result.stdout.splitlines() if line.startswith("n/")]
+
+
+def rollout_header(path: str) -> dict[str, Any]:
+    try:
+        with open(path, encoding="utf-8") as stream:
+            line = stream.readline(HEADER_LIMIT)
+        record = json.loads(line)
+    except (OSError, ValueError):
+        raise Refused("A Codex conversation file held by the process cannot be read") from None
+    payload = record.get("payload") if isinstance(record, dict) and record.get("type") == "session_meta" else None
+    if not isinstance(payload, dict):
+        raise Refused("A Codex conversation file held by the process has no session header")
+    return payload
+
+
+def codex_home(env: Mapping[str, str]) -> Path:
+    configured = env.get("CODEX_HOME", "").strip()
+    return Path(configured) if configured else Path.home() / ".codex"
+
+
+def held_codex_threads(paths: Sequence[str]) -> tuple[dict[str, str], dict[str, str]]:
+    """Return ({thread: codex home} for locks, {thread: rollout path}) among held files."""
+    locks: dict[str, str] = {}
+    rollouts: dict[str, str] = {}
+    for path in paths:
+        lock = LOCK_RE.match(path)
+        if lock:
+            locks[lock["id"].lower()] = lock["home"]
+            continue
+        rollout = ROLLOUT_RE.match(path)
+        if rollout:
+            rollouts[rollout["id"].lower()] = path
+    return locks, rollouts
+
+
+def live_codex_thread(paths: Sequence[str], env: Mapping[str, str]) -> tuple[str | None, int]:
+    """The one root thread the process owns, and how many root threads it holds.
+
+    The thread is None unless exactly one is held, because `/new` and `/resume` leave the
+    earlier thread's lock held for a while and nothing says which one is live."""
+    locks, rollouts = held_codex_threads(paths)
+    roots: list[str] = []
+    for thread, home in locks.items():
+        rollout = rollouts.get(thread)
+        if rollout is not None:
+            header = rollout_header(rollout)
+            if str(header.get("id", "")).lower() != thread:
+                raise Refused("A Codex conversation file does not match its thread lock")
+            if header.get("thread_source") == "subagent":
+                continue
+        roots.append(thread)
+    if len(roots) != 1:
+        return None, len(roots)
+    thread = roots[0]
+    if Path(locks[thread]).resolve() != codex_home(env).resolve():
+        raise Refused("The Codex process uses a different CODEX_HOME than the new pane would; the fork would not find the conversation")
+    if thread not in rollouts:
+        raise Refused("This Codex conversation has no saved messages yet, so there is nothing to fork")
+    return thread, 1
+
+
+def codex_options(process: Mapping[str, Any]) -> list[str]:
+    """Launch arguments without Herdr's own `--no-daemon`; empty means a plain `codex`."""
+    argv = entrypoint_argv(dict(process))
+    return [item for item in argv[1:] if item != "--no-daemon"]
+
+
+def plan_codex(process: Mapping[str, Any], env: Mapping[str, str], list_paths: Callable[[int], list[str]]) -> tuple[str | None, str, list[str], bool, str]:
+    """Return (source id, cwd, command, picker, note). The app starts Codex with --no-daemon, so the fork does too."""
+    cwd = require_directory(process.get("cwd"), "The Codex working directory")
+    paths = list_paths(process["pid"])
+    thread, held = live_codex_thread(paths, env)
+    if thread is None:
+        if codex_options(process):
+            if held:
+                raise Refused("This Codex process holds several conversations (after /new, /resume or sub-agents), so which one "
+                              "is live cannot be proven. Nothing was started")
+            raise Refused("No Codex conversation is held by this process (a shared Codex daemon owns it), so its live "
+                          "conversation cannot be proven. Nothing was started")
+        # A plain codex has no launch arguments to lose: the native picker lets the person choose.
+        return None, cwd, ["codex", "--no-daemon", "fork"], True, "no live Codex conversation was proven; choose the source in Codex's fork picker"
+    launch = fork_launch("codex", thread, entrypoint_argv(dict(process)), {}, read_only=False,
+                         bridge=ROOT / "scripts/runtime_bridge.ts", omp_overlay=ROOT / "scripts/read-only-omp.yml")
+    rollout = held_codex_threads(paths)[1][thread]
+    flags, note = codex_permission_flags(entrypoint_argv(dict(process)), codex_recorded_policy(rollout))
+    command = ["codex", "--no-daemon", *launch.argv[1:], *flags]
+    # The held files are the only identity source: confirm them again after building the command.
+    if live_codex_thread(list_paths(process["pid"]), env)[0] != thread:
+        raise Refused("The Codex conversation changed while planning the fork")
+    return thread, cwd, command, False, note
+
+
+# --- Entry points ----------------------------------------------------------
+
+def plan_fork(raw: Any, env: Mapping[str, str] | None = None, *,
+              start_time: Callable[[int], str] = process_start_utc,
+              list_paths: Callable[[int], list[str]] = lsof_paths) -> Plan:
+    environment = os.environ if env is None else env
+    source: dict[str, Any] = {}
+    agent: str | None = None
+    try:
+        address, terminal, process, status = read_snapshot(raw)
+        source = source_summary(address, process, status.get("state"))
+        agent = identify(process, status)
+        require_supported(agent)
+        require_idle(status.get("state"))
+        if agent == "claude":
+            source_id, child_id, cwd, command, note = plan_claude(process, environment, start_time)
+            return Plan("ready", agent, launch_in(cwd, command), command, cwd, None, source_id, child_id, source, note)
+        source_id, cwd, command, picker, note = plan_codex(process, environment, list_paths)
+        return Plan("awaiting_selection" if picker else "ready", agent, launch_in(cwd, command), command, cwd, None,
+                    source_id, None, source, note)
+    except (Refused, ContractError) as exc:
+        return refused(str(exc), agent=agent, source=source)
+
+
+def hc_executable(env: Mapping[str, str]) -> str:
+    for candidate in (env.get("HC_BIN"), shutil.which("hc"), str(Path.home() / ".local/bin/hc")):
+        if candidate and Path(candidate).is_file():
+            return candidate
+    raise Refused("hc was not found")
+
+
+def fetch_snapshot(address: str, env: Mapping[str, str]) -> Any:
+    try:
+        result = subprocess.run([hc_executable(env), "get", address, "--json"], capture_output=True, text=True,
+                                check=True, timeout=15)
+        return json.loads(result.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise Refused(f"Cannot read terminal {address} from herdr-core") from None
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Plan a native Panel Fork for a Herdr desktop-app terminal")
+    parser.add_argument("command", choices=("plan",))
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--snapshot-json", help="the source terminal as printed by `hc get <terminal> --json`")
+    group.add_argument("--terminal", help="read the terminal with hc (uses this process's HC_SESSION)")
+    args = parser.parse_args(argv)
+    if sys.version_info < (3, 10):
+        plan = refused("Panel Fork needs Python 3.10 or newer; install one and point the mod at it")
+    else:
+        try:
+            raw = json.loads(args.snapshot_json) if args.snapshot_json else fetch_snapshot(args.terminal, os.environ)
+            plan = plan_fork(raw)
+        except Refused as exc:
+            plan = refused(str(exc))
+        except ValueError:
+            plan = refused("The terminal description is not valid JSON")
+    print(json.dumps(asdict(plan), ensure_ascii=False, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

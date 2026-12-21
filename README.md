@@ -9,6 +9,10 @@ gets a read-only store snapshot and resumes only the new id. OpenCode and
 Copilot adapters require the prerequisites below. Antigravity and Hermes
 are recognized but safely rejected, not silently resumed.
 
+This repository has two front ends for the same rules: the Herdr **TUI plugin**
+(everything below until "Herdr desktop app") and a mod for the **Herdr desktop
+app** (`herdr-app/`, Claude Code and Codex only).
+
 The parent receives no keystrokes or automatic child replies. Native bookkeeping
 can still append fork metadata, notably Copilot's source `session.info` fork event.
 Normal forks use native permissions and tools. Read-only mode is a separate option.
@@ -92,6 +96,140 @@ Automation must select the server and pane explicitly:
 ```sh
 python3 scripts/fork_from_message.py --session default --pane <pane-id> --no-focus
 ```
+
+## Herdr desktop app
+
+The desktop app (`herdr-app`, terminals hosted by herdr-core `hc`) has no plugin
+API and none of the `HERDR_*` context the TUI plugin relies on. The `panel-fork` mod
+in `herdr-app/mods/panel-fork/` does the same job there: with a Claude Code or Codex
+pane focused, one key press opens a native fork of that conversation in a new pane
+to the right, in the source session's folder. There is no picker and no dialog.
+A dialog appears only when the fork is refused, and it states the reason.
+
+| Harness | In the app | Live session ID comes from |
+| --- | --- | --- |
+| Claude Code | Native fork | `~/.claude/sessions/<pid>.json` of the foreground process (checked against the process start time, `interactive` kind, `idle` status and an existing transcript) |
+| Codex | Native fork | The `thread-writer-locks/<thread>.lock` files the foreground process holds open (`lsof`), accepted only when exactly one root thread is held |
+| Plain `codex` with no thread held | Native picker, reported as `awaiting_selection` | Same rule as the TUI fallback |
+| Every other harness | Refused before any pane exists | Their identity needs the TUI integration or the owner bridge, which the app does not provide |
+
+The launch arguments of the source (`--resume ID`) are never used as the fork source:
+they go stale after `/clear`, `/resume` and account copies. The source must report
+`idle` or `done`; `working` and `blocked` sources are refused and receive no input.
+
+How it works. `main.js` is thin. It reads the focused terminal with the app's own
+`hc(["get", ...])`, runs `scripts/herdr_app_fork.py plan --snapshot-json ...` through `exec()`
+and receives a plan: refused with a reason, or the exact command to start. It re-reads
+the terminal, and if the process, its arguments, its state and the focus still match it
+runs `pane.split {pane, direction: "right", argv}`. The engine reuses `agent_contracts`
+and `harness_identity`, so the TUI and the app share launch-option and product rules.
+The app has no folder argument for `pane.split`, so the command is wrapped as
+`/bin/sh -c 'cd "$0" && exec "$@"' <folder> <agent command>`.
+
+Native commands. Claude: `claude --resume SOURCE_ID --fork-session --model ... --session-id NEW_ID`.
+Codex: `codex --no-daemon fork SOURCE_ID --model ... --profile ...`. The engine's
+allowlisted launch options are copied (see "Native launches"): `--model`/`--effort` for Claude,
+`--model`/`--profile` for Codex. `--no-daemon` is always added to Codex, as the app starts it.
+
+**App-only difference: the source's current permission mode is copied.** The TUI engine never relays
+permission flags. In the app the fork keeps the source conversation's permission mode (a design choice
+of the person using it). The mode comes from what the harness recorded at the source's **last turn**,
+not from the launch arguments: a source launched with bypass and later switched to a narrower mode
+(Shift+Tab) must not fork back into bypass. Two limits remain, and either can make a fork wider than its source:
+
+1. A switch made after the last message is not visible, because neither harness records a switch until the
+   next turn. After a resume that means a switch made before the first message: the fork then gets the launch mode.
+2. The process start proves an entry was written after this process started, not that this process wrote it.
+   A conversation opened with `/resume` inside a running process, or open in two processes at once, can take the
+   newer recorded mode of another process. Checked with Claude 2.1.353: `/resume` keeps the running process's mode and
+   writes no mode entry, and the first message after it is followed by a `permission-mode` entry that still holds the
+   conversation's earlier mode (a `user` entry `auto`, then `permission-mode` `bypassPermissions`), which is the newest
+   in file order. No session-file or transcript field says when a process adopted its conversation (`nameSince`
+   follows the name, not the conversation), so the engine cannot date it. Do not fork a pane that was `/resume`d or
+   shares its conversation with another pane when the two panes are in different modes.
+
+A recorded mode is used only if the process wrote it. A resumed Claude process
+(`claude --allow-dangerously-skip-permissions --permission-mode auto --resume ID`) writes nothing until its first
+message, so the transcript's newest mode is the earlier process's, possibly bypass. The engine compares the
+mode entry's timestamp (UTC) with the verified process start (`procStart`, checked against `ps`). A
+`permission-mode` entry has no timestamp, so the nearest timestamped entry before it dates it. A mode written
+before the process started is not used; the `--permission-mode` on the live launch arguments is, and with none
+the fork starts in your configured default, as the source did. Slash commands such as `/context` write
+timestamped entries but no mode entry, so a newer timestamp alone does not make the recorded mode current. If the
+timestamps are missing or unreadable, the launch `--permission-mode` is used, and with none the fork is refused
+rather than guessed. The code is `claude_permission_flags` and
+`codex_permission_flags` in `herdr_app_fork.py`. The file is read backward and stops at the newest match, and never more than the last 64 MiB.
+
+| Harness | Recorded value (newest wins) | Passed to the fork |
+| --- | --- | --- |
+| Claude Code | `permissionMode` of the newest `type: "user"` or `type: "permission-mode"` transcript entry, in file order. One of `default`, `acceptEdits`, `plan`, `auto`, `dontAsk`, `bypassPermissions`; anything else is refused | `--permission-mode <recorded>`, plus `--allow-dangerously-skip-permissions` only when it is on the source's launch arguments. Entry older than the process start, no entry, or timestamps unreadable: the `--permission-mode` on the launch arguments, if any (an unknown value is refused); with none, no `--permission-mode` and the fork uses your configured default (refused when the timestamps are unreadable) |
+| Codex | `approval_policy` and `sandbox_policy.type` of the newest `turn_context` rollout entry (`on-request`/`never`, `read-only`/`workspace-write`/`danger-full-access`; anything else is refused) | `--ask-for-approval` and `--sandbox` with those values, always, even when the source was launched without permission options: it may have relied on the Codex configuration and been narrowed in the session (`/approvals`), and the fork would otherwise start at the configured, possibly wider, policy. `--dangerously-bypass-approvals-and-sandbox` only when it is on the launch arguments and the recorded policy is still `never` plus `danger-full-access` (full access is otherwise passed as the two values). No recorded turn: the `--ask-for-approval` and `--sandbox` values on the launch arguments, if any (an unknown value is refused, the bypass switch is not passed); with none, nothing and the fork reads the Codex configuration |
+
+A recorded `bypassPermissions` is passed on only if the source was launched with `--allow-dangerously-skip-permissions`
+or `--permission-mode bypassPermissions`; otherwise the fork is refused, because that mode cannot be verified.
+The launch arguments still decide which options apply at all. A listed option with a missing or malformed value
+is refused. Prompts, credentials, `--resume`/`--continue`/`--session-id` values and every unknown flag are
+never copied, and an option's value is never read as a flag. A read-only fork would not inherit any of this (the
+app does not expose read-only mode). The TUI plugin's `safe_launch_flags` contract is unchanged.
+
+Why the key opens an overlay. `mod.open:panel-fork` opens the mod as an invisible 1x1
+frameless window overlay (`mod.json`), the mod forks, and it closes itself. That works with
+the stock `cmd-alt-f` binding and needs no layout change or docked copy. A
+`<mod>.<command>` binding would need a shown copy listening on `nextCommand()` in every layout.
+A `window` overlay does not take the keyboard or dim the screen.
+
+### Install
+
+Requires the Herdr app with herdr-core 0.1.23+ (`herdr-app --version`), Python 3.10+
+(the mod tries `/opt/homebrew/bin/python3`, `/usr/local/bin/python3`, `python3`, then
+`/usr/bin/python3`; macOS's own `python3` may be 3.9 and then refuses with that reason),
+and `/usr/sbin/lsof` for Codex.
+
+```sh
+git clone https://github.com/seungwonme/herdr-fork-from-message.git ~/.agents/plugins/herdr-fork-from-message
+~/.agents/plugins/herdr-fork-from-message/herdr-app/install.sh
+herdr-app check ~/.config/herdr-app/mods/panel-fork
+```
+
+The script copies `main.js` and `mod.json` into `~/.config/herdr-app/mods/panel-fork/`
+(`HERDR_APP_HOME` selects another home). The mod looks for the engine at
+`~/.agents/plugins/herdr-fork-from-message/scripts/herdr_app_fork.py`; when you install from a
+checkout elsewhere the script writes that checkout's engine path to
+`mods/panel-fork/engine-path`. Rerun the script after changing `herdr-app/mods/`.
+Engine changes apply immediately. The script never edits `keys.json`; bind a key yourself:
+
+```json
+{ "global": { "cmd-alt-f": "mod.open:panel-fork" } }
+```
+
+The mod also adds a command palette entry. To remove it, delete
+`~/.config/herdr-app/mods/panel-fork` and the key binding.
+
+### Limits
+
+- Claude Code and Codex only, on this computer. Remote machines (`machine/t7` addresses) are refused.
+- Codex keeps an earlier thread's lock for a few minutes after `/new`, `/resume` or a sub-agent
+  spawn. While the process holds several root threads the live one is not provable, so the fork
+  is refused (or opens the picker for a plain `codex`) rather than guessing.
+- A Codex run through the shared daemon (no `--no-daemon`) holds no files in the client process, so it
+  cannot be identified. A source launched with custom `CLAUDE_CONFIG_DIR`/`CODEX_HOME`
+  that differs from the app's environment is refused.
+- A conversation with no saved messages yet (a fresh Claude after `/clear`, a new Codex thread)
+  has nothing to fork and is refused.
+- The new pane runs the agent as its own process, so closing the agent closes that pane.
+  Codex's "Hooks need review" dialog, when your Codex configuration has an untrusted hook,
+  appears in the fork as in any new Codex process. The fork never answers it.
+- Both panes share files; a conversation fork is **not a Git worktree**.
+
+### Verification
+
+`./scripts/check.sh` runs the engine tests (`tests/test_herdr_app_fork.py`), the mod test with a
+recorded `herdr` module (`tests/herdr_app_mod.test.ts`) and `herdr-app check` on the mod. The window
+path was exercised on an isolated app instance and core (`HERDR_APP_HOME` plus `HC_SESSION`), never on a
+real window: a fork through `mod.open` of a Claude and a Codex conversation, the source folder, a new
+session ID with inherited history and an unchanged parent, plus refusals for a shell pane and a working
+source that create no pane. Inherited history was observed for both harnesses; a Claude fork also
+answered a question about a throwaway codeword from the parent, and a Codex fork was not asked.
 
 ## Installation and identity
 

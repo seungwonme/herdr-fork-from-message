@@ -12,8 +12,18 @@ for path in (*Path("scripts").glob("*.py"), *Path("tests").glob("*.py")):
     compile(path.read_text(encoding="utf-8"), str(path), "exec")
 PY
 
-bun test tests/runtime_bridge.test.ts
-biome check scripts/runtime_bridge.ts tests/runtime_bridge.test.ts
+bun test tests/runtime_bridge.test.ts tests/herdr_app_mod.test.ts
+biome check scripts/runtime_bridge.ts tests/runtime_bridge.test.ts tests/herdr_app_mod.test.ts herdr-app/mods/panel-fork/main.js
+
+if command -v herdr-app >/dev/null 2>&1; then
+    # Check a copy under a scratch app home: the check writes type files next to the mod
+    # and must not touch the real window's files either.
+    app_home=$(mktemp -d)
+    mkdir -p "$app_home/mods"
+    cp -R herdr-app/mods/panel-fork "$app_home/mods/panel-fork"
+    HERDR_APP_HOME="$app_home" herdr-app check "$app_home/mods/panel-fork"
+    rm -r "$app_home"
+fi
 
 if command -v herdr >/dev/null 2>&1; then
     herdr --version
