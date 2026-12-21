@@ -552,11 +552,11 @@ def plan_fork(raw: Any, env: Mapping[str, str] | None = None, *,
             return Plan("awaiting_selection" if picker else "ready", agent, launch_in(cwd, command), command, cwd, None,
                         source_id, None, source, note)
         if agent == "grok":
-            planned = others.plan_grok(process, list_paths, start_time)
+            planned = others.plan_grok(process, list_paths, start_time, executable_of(process["pid"]), environment)
         elif agent == "cursor":
             planned = others.plan_cursor(process, state, list_paths, commit, now, cursor_copy)
         else:
-            planned = others.plan_agy(process, list_paths, commit, environment, agy_branch)
+            planned = others.plan_agy(process, list_paths, commit, environment, executable_of(process["pid"]), agy_branch)
         if planned.commit_required:
             return Plan("commit_required", agent, [], [], planned.cwd, None, planned.source_id, None, source, planned.note)
         return Plan("ready", agent, launch_in(planned.cwd, planned.command), planned.command, planned.cwd, None,

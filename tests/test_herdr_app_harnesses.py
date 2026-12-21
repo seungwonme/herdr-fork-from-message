@@ -11,6 +11,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+import unittest.mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
@@ -51,9 +52,9 @@ class Workspace(unittest.TestCase):
         self.cwd.mkdir()
         self.paths: list[str] = []
 
-    def plan(self, raw, *, executable, **options):
+    def plan(self, raw, *, executable, env=None, **options):
         options.setdefault("start_time", lambda pid: STARTED)
-        return engine.plan_fork(raw, {}, list_paths=lambda pid: self.paths, executable_of=lambda pid: executable, **options)
+        return engine.plan_fork(raw, env or {}, list_paths=lambda pid: self.paths, executable_of=lambda pid: executable, **options)
 
 
 # --- Which program is it ---------------------------------------------------------------------------------------
@@ -119,7 +120,10 @@ class GrokTests(Workspace):
     def setUp(self):
         super().setUp()
         self.home = self.root / "grok-home"
-        self.exe = program(self.root, "grok")
+        self.grok_exe = program(self.root / ".grok/downloads", "agent-host-2.0.25-macos-aarch64")
+        self.exe = str(self.root / "bin" / "grok")  # the launcher on PATH: a link to the agent host
+        os.makedirs(self.root / "bin", exist_ok=True)
+        os.symlink(self.grok_exe, self.exe)
         self.rows = [{"session_id": SOURCE, "pid": PID, "pid_start": STARTED_MICROS, "cwd": str(self.cwd),
                       "opened_at": "2026-12-20T17:00:00Z"}]
         self.write(mode=None)
@@ -140,7 +144,8 @@ class GrokTests(Workspace):
     def plan_grok(self, argv=None, **options):
         argv = argv or [self.exe]
         raw = terminal(argv, app="grok", cwd=str(self.cwd))
-        return self.plan(raw, executable=GROK_EXE, **options)
+        options.setdefault("env", {"PATH": str(self.root / "bin")})
+        return self.plan(raw, executable=self.grok_exe, **options)
 
     def test_forks_the_conversation_the_process_holds_not_the_one_on_argv(self):
         plan = self.plan_grok([self.exe, "--resume", OTHER, "--fork-session"])
@@ -153,11 +158,29 @@ class GrokTests(Workspace):
         self.assertEqual(plan.argv[:4], ["/bin/sh", "-c", 'cd "$0" && exec "$@"', str(self.cwd)])
         self.assertEqual(plan.argv[4:], plan.command)
 
-    def test_the_command_starts_the_program_the_source_started_never_a_bare_name(self):
+    def test_the_command_starts_the_launcher_the_source_was_started_with_never_a_bare_name(self):
         self.assertEqual(self.plan_grok().command[0], self.exe)
-        plan = self.plan_grok(["grok"])
-        self.assertEqual(plan.status, "refused")
-        self.assertIn("no longer available", plan.reason)
+        # A shell starts `grok` with the bare name as argv[0]: the launcher is found by name and proven to be the same file.
+        bare = self.plan_grok(["grok", "--yolo"])
+        self.assertEqual(bare.status, "ready", bare.reason)
+        self.assertEqual(bare.command[0], self.exe)
+        self.assertEqual(bare.command[4:], ["--always-approve"])
+
+    def test_a_launcher_that_is_not_the_program_the_kernel_started_is_not_used(self):
+        other = program(self.root / "elsewhere", "grok")  # a different program with the same name, first on PATH
+        for argv, env in (([other], {"PATH": str(self.root / "bin")}), (["grok"], {"PATH": str(Path(other).parent)}),
+                          (["grok"], {"PATH": ""})):
+            with self.subTest(argv=argv, path=env["PATH"][-12:]):
+                with unittest.mock.patch.object(harness, "search_dirs", lambda e, env=env: [d for d in env["PATH"].split(os.pathsep) if d]):
+                    plan = self.plan_grok(argv, env=env)
+                self.assertEqual(plan.status, "refused")
+                self.assertIn("no longer available", plan.reason)
+
+    def test_a_cursor_named_link_to_the_grok_program_is_a_grok_launcher(self):
+        link = str(self.root / "bin" / "cursor-agent")
+        os.symlink(self.grok_exe, link)
+        plan = self.plan_grok([link])
+        self.assertEqual((plan.status, plan.agent, plan.command[0]), ("ready", "grok", link))
 
     def test_model_and_effort_are_copied_and_prompts_are_not(self):
         plan = self.plan_grok([self.exe, "--model", "grok-x", "--effort", "high", "--system-prompt", "secret", "do the thing"])
@@ -238,7 +261,7 @@ class GrokTests(Workspace):
     def test_a_working_or_blocked_source_is_refused(self):
         for state in ("working", "blocked"):
             raw = terminal([self.exe], app="grok", state=state, cwd=str(self.cwd))
-            plan = self.plan(raw, executable=GROK_EXE)
+            plan = self.plan(raw, executable=self.grok_exe, env={"PATH": str(self.root / "bin")})
             self.assertEqual(plan.status, "refused")
             self.assertIn("idle", plan.reason)
 
@@ -517,9 +540,13 @@ class AntigravityTests(Workspace):
         self.assertEqual((plan.status, plan.argv), ("refused", []))
         self.assertIn("could not be forked", plan.reason)
 
-    def test_the_name_alone_is_not_a_program(self):
-        plan = self.plan_agy(["antigravity"], commit=True)
-        self.assertEqual(plan.status, "refused")
+    def test_a_bare_name_resolves_to_the_program_the_kernel_started(self):
+        plan = self.plan_agy(["antigravity", "--mode", "plan"], commit=True)
+        self.assertEqual(plan.status, "ready", plan.reason)
+        self.assertEqual(plan.command[0], self.exe)
+        gone = self.plan(terminal(["antigravity"], app="antigravity", cwd=str(self.cwd), name="antigravity"),
+                         executable=str(self.root / "gone" / "antigravity"), commit=True)
+        self.assertEqual(gone.status, "refused")
 
 
 class AntigravityRpcTests(unittest.TestCase):

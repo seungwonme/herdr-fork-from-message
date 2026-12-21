@@ -40,7 +40,8 @@ const PYTHONS = [
 class Refusal extends Error {}
 
 // "done" turns into "idle" when the person looks at the pane, which is how they got here.
-const settled = (state) => (state === "done" ? "idle" : state);
+// Cursor Agent reports no state (`status: null`): both sides then read as null.
+const settled = (state) => (state === "done" ? "idle" : (state ?? null));
 
 function sameSource(plan, terminal) {
 	const fg = terminal?.foreground ?? {};

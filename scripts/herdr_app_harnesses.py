@@ -85,16 +85,42 @@ def may_be_harness(process: Mapping[str, Any]) -> bool:
                                           or name.startswith("agent-host")) for name in names)
 
 
-def absolute_program(process: Mapping[str, Any], what: str) -> str:
-    """The command to start for the fork: the path the source was started with, never a bare name.
+def search_dirs(env: Mapping[str, str]) -> list[str]:
+    """Where a launcher name may live: the PATH the engine has plus the places these harnesses install to.
 
-    A bare `cursor-agent` can resolve to Grok on a PATH that has Grok's links first."""
+    A GUI app's PATH is minimal, so the usual install folders are added."""
+    home = Path.home()
+    found = [d for d in env.get("PATH", "").split(os.pathsep) if os.path.isabs(d)]
+    for folder in (home / ".local/bin", home / ".grok/bin", Path("/opt/homebrew/bin"), Path("/usr/local/bin")):
+        if str(folder) not in found:
+            found.append(str(folder))
+    return found
+
+
+def runnable(path: str) -> bool:
+    return os.path.isabs(path) and Path(path).name not in ("node", "bun") and os.path.isfile(path) and os.access(path, os.X_OK)
+
+
+def absolute_program(process: Mapping[str, Any], what: str, executable: str | None = None, env: Mapping[str, str] | None = None,
+                     same_file: bool = False) -> str:
+    """The command to start for the fork: an absolute path, never a bare name.
+
+    A shell starts `grok` with `argv[0]` set to the bare name, and a bare `cursor-agent` can resolve to Grok on a PATH that
+    has Grok's links first. With `same_file`, the path must be the very file the kernel started (symlinks resolved), found
+    by the launcher's name in the usual folders when argv has only the name. Without it, only an absolute `argv[0]` is
+    used, because the program the kernel started (Cursor's `node`) is not the launcher."""
     argv = process.get("argv")
     program = argv[0] if isinstance(argv, list) and argv and isinstance(argv[0], str) else ""
-    if (not os.path.isabs(program) or Path(program).name in ("node", "bun") or not os.path.isfile(program)
-            or not os.access(program, os.X_OK)):
-        raise Refused(f"The path {what} was started from is no longer available, so the fork cannot start it. Nothing was started")
-    return program
+    if same_file and executable is not None:
+        verified = os.path.realpath(executable)
+        name = Path(program).name
+        candidates = [program] if os.path.isabs(program) else [os.path.join(d, name) for d in search_dirs(env or {})] if name else []
+        for candidate in candidates:
+            if runnable(candidate) and os.path.realpath(candidate) == verified:
+                return candidate
+    elif runnable(program):
+        return program
+    raise Refused(f"The path {what} was started from is no longer available, so the fork cannot start it. Nothing was started")
 
 
 # --- Permission options from the live launch arguments ---------------------------------------------------------
@@ -179,7 +205,8 @@ GROK_LEASE = re.compile(rf"^(?P<home>/.+)/agent-host/session-leases/(?P<id>{UUID
 GROK_MODES = ("default", "plan", "ask")
 
 
-def plan_grok(process: Mapping[str, Any], list_paths: Callable[[int], list[str]], start_time: Callable[[int], str]) -> Planned:
+def plan_grok(process: Mapping[str, Any], list_paths: Callable[[int], list[str]], start_time: Callable[[int], str],
+              executable: str, env: Mapping[str, str]) -> Planned:
     pid = process["pid"]
     cwd = require_directory(process.get("cwd"), "The Grok working directory")
     leases = [match for path in list_paths(pid) if (match := GROK_LEASE.match(path))]
@@ -233,7 +260,7 @@ def plan_grok(process: Mapping[str, Any], list_paths: Callable[[int], list[str]]
     launch = fork_launch("grok", session, argv, {}, read_only=False, bridge=ROOT / "scripts/runtime_bridge.ts",
                          omp_overlay=ROOT / "scripts/read-only-omp.yml")
     options = launch_permission_options("grok", argv)
-    command = [absolute_program(process, "Grok"), *launch.argv[1:], *options]
+    command = [absolute_program(process, "Grok", executable, env, same_file=True), *launch.argv[1:], *options]
     note = (f"Grok's own fork keeps the session's {picked} mode; "
             + ("approval options copied from the launch arguments" if options else "no approval option was on the launch arguments")
             + ". Auto-review and Always-approve switched on inside the window are not recorded and are not copied")
@@ -380,7 +407,7 @@ def agy_fork(program: str, source: str, *, cwd: str, environment: Mapping[str, s
 
 
 def plan_agy(process: Mapping[str, Any], list_paths: Callable[[int], list[str]], commit: bool, env: Mapping[str, str],
-             fork: Callable[..., str] = agy_fork) -> Planned:
+             executable: str, fork: Callable[..., str] = agy_fork) -> Planned:
     cwd = require_directory(process.get("cwd"), "The Antigravity working directory")
     # The process keeps the presence lock of its conversation for as long as it has it open. The conversation file is held
     # only while a turn runs, so it is not evidence; its existence only says there is something to fork.
@@ -397,7 +424,9 @@ def plan_agy(process: Mapping[str, Any], list_paths: Callable[[int], list[str]],
     argv = list(process["argv"])
     flags = safe_launch_flags("agy", argv)
     options = launch_permission_options("agy", argv)
-    program = absolute_program(process, "Antigravity")
+    # `agy` is a wrapper that starts the program by its full path; started directly, the program has its full path too.
+    program = absolute_program(process, "Antigravity") if os.path.isabs(str(process["argv"][0])) else absolute_program(
+        {"argv": [executable]}, "Antigravity")
     note = ("nothing records an Antigravity conversation's current mode, so the permission options on its launch arguments "
             "are copied" if options else "no permission option was on the launch arguments")
     if not commit:

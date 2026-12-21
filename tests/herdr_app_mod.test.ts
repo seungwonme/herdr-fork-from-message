@@ -6,7 +6,7 @@ import { beforeEach, describe, expect, mock, test } from "bun:test";
 type Terminal = {
 	address: string;
 	foreground: { pid: number; argv: string[] };
-	status: { state: string };
+	status: { state: string } | null;
 };
 type Call = [string, ...unknown[]];
 
@@ -187,6 +187,46 @@ describe("panel-fork mod", () => {
 				{ pane: "p1", direction: "right", argv: ready.argv },
 			],
 		]);
+	});
+
+	test("a Cursor pane that reports no state is not a changed source", async () => {
+		const cursor = (): Terminal => ({
+			address: "t9",
+			foreground: { pid: 7, argv: ["/opt/homebrew/bin/cursor-agent"] },
+			status: null,
+		});
+		const source = {
+			terminal: "t9",
+			pid: 7,
+			argv: ["/opt/homebrew/bin/cursor-agent"],
+			state: null,
+		};
+		const ready = plan({
+			argv: [
+				"/bin/sh",
+				"-c",
+				'cd "$0" && exec "$@"',
+				"/work",
+				"cursor-agent",
+				"--resume",
+				"NEW",
+			],
+		});
+		state.terminals = [cursor(), cursor()];
+		state.engines = [
+			plan({ status: "commit_required", argv: [], source }),
+			ready,
+		];
+		await start();
+		expect(called("exec").length).toBe(2);
+		expect(called("run")).toEqual([
+			[
+				"run",
+				"pane.split",
+				{ pane: "p1", direction: "right", argv: ready.argv },
+			],
+		]);
+		expect(called("openOverlay")).toEqual([]);
 	});
 
 	test("nothing is copied when the source changed after the plan", async () => {
