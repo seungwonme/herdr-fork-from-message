@@ -24,7 +24,7 @@ Both panels share files; a conversation fork is **not a Git worktree**.
 | --- | --- | --- |
 | Claude Code 2.1.310 | Native | Trusted Herdr ID; explicit new UUID |
 | Codex 0.164.0 | Native | Trusted Herdr ID; child identity can remain pending until a new prompt |
-| Grok 1.0.92 | Native | `grok --resume ID --fork-session --session-id NEW`; trusted Herdr ID. Provider E2E unverified |
+| Grok 1.0.92 | Native | `grok --resume ID --fork-session`; trusted Herdr ID. Grok chooses the child ID: 2.0.25 rejects `--session-id` together with `--fork-session`, and the plugin does not pass it. TUI provider E2E unverified (the app path was run on 2.0.25) |
 | OMP 18.16.0 | Native launch contract | Fresh owner bridge; installed CLI flags checked, current provider E2E unverified |
 | Pi 1.3.0 | Verified native fixture | Owner bridge; distinct IDs, all fixture entries inherited, parent ID unchanged |
 | OMO 5.1.46 | Verified native fixture | Owner bridge; original OMO launcher/config roots/extensions retained, not replaced by Pi |
@@ -341,7 +341,7 @@ launch and its identity is checked after child startup. Native paths are:
 
 ```text
 claude --resume ID --fork-session --session-id NEW_ID
-grok --resume ID --fork-session --session-id NEW_ID
+grok --resume ID --fork-session
 cursor --resume NEW_ID
 codex fork ID
 omp --fork PATH
@@ -539,7 +539,7 @@ credentials, global rules, skills, existing hooks or keybindings are deleted.
 - [Copilot fork schema](https://github.com/github/copilot-sdk/blob/v0.2.2/nodejs/src/generated/rpc.ts#L394-L410): omit `toEventId` for all events.
 - [OpenCode session selection](https://github.com/anomalyco/opencode/blob/v2.1.4/packages/cli/src/session-target.ts).
 - [Cursor slash commands](https://cursor.com/docs/cli/reference/slash-commands). Cursor 2026.11.22 still has no `--fork` flag; `/fork` switches the current process.
-- [Grok sessions](https://docs.x.ai/build/features/sessions). Checked against Grok 1.0.92 `--resume --fork-session --session-id`.
+- [Grok sessions](https://docs.x.ai/build/features/sessions). Checked against Grok 1.0.92 `--resume --fork-session`; Grok 2.0.25 rejects `--session-id` with `--fork-session`.
 - [Antigravity conversations](https://antigravity.google/docs/cli/conversations).
 
 [MIT license](LICENSE). Upstream attribution retained.
