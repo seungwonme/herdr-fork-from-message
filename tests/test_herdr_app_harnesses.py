@@ -43,11 +43,13 @@ def program(root: Path, name: str) -> str:
     return str(path)
 
 
-def grok_screen(label=None, model="Grok 4.7 (high)"):
+def grok_screen(label=None, model="Grok 4.7 (high)", width=80):
     """The bottom of a Grok window: the input box's border carries the model and, unless it is Agent, the mode."""
     title = model + (f" · {label}" if label else "")
-    return "\n".join(["  Hooks loaded with 7 errors. See /hooks or grok inspect.", "  ╭" + "─" * 70 + "╮", "  │ ❯" + " " * 66 + "│",
-                      "  ╰" + "─" * (68 - len(title)) + f" {title} ─╯", "  Shift+Tab:mode  │  Ctrl+.:shortcuts      [unified]", ""])
+    edge = f" {title} ─╯"
+    return "\n".join(["  Hooks loaded with 7 errors. See /hooks or grok inspect.", "  ╭" + "─" * (width - 4) + "╮",
+                      "  │" + " ❯".ljust(width - 4) + "│", "  ╰" + "─" * (width - 3 - len(edge)) + edge,
+                      "  Shift+Tab:mode  │  Ctrl+.:shortcuts      [unified]", ""])
 
 
 def agy_screen(label="auto", model="Gemini Neon · high"):
@@ -221,8 +223,8 @@ class GrokTests(Workspace):
                                             "--permission-mode", "default"])
 
     def test_the_other_permission_options_on_the_launch_arguments_are_copied_in_their_documented_spelling(self):
-        plan = self.plan_grok([self.exe, "--sandbox", "strict", "--deny", "Bash(rm:*)", "--allowedTools", "Read", "--tools", "Read,Grep",
-                               "--disallowed-tools", "Bash"], screen=grok_screen("always-approve"))
+        plan = self.plan_grok([self.exe, "--yolo", "--sandbox", "strict", "--deny", "Bash(rm:*)", "--allowedTools", "Read", "--tools",
+                               "Read,Grep", "--disallowed-tools", "Bash"], screen=grok_screen("always-approve"))
         self.assertEqual(plan.command[4:], ["--sandbox", "strict", "--deny", "Bash(rm:*)", "--allow", "Read", "--tools", "Read,Grep",
                                             "--disallowed-tools", "Bash", "--always-approve"])
 
@@ -234,8 +236,8 @@ class GrokTests(Workspace):
                 self.assertEqual(plan.status, "ready", plan.reason)
                 self.assertEqual(plan.command[4:], ["--permission-mode", "default"])
                 self.assertEqual(plan.mode, "agent")
-        plan = self.plan_grok([self.exe], screen=grok_screen("always-approve"))  # started plain, then switched to Always-approve
-        self.assertEqual((plan.command[4:], plan.mode), (["--always-approve"], "always-approve"))
+        plan = self.plan_grok([self.exe, "--permission-mode", "auto"], screen=grok_screen("auto-review"))
+        self.assertEqual((plan.command[4:], plan.mode), (["--permission-mode", "auto"], "auto-review"))
 
     def test_every_window_mode_maps_to_options_that_are_not_wider(self):
         for label, picked, expected in ((None, None, ["--permission-mode", "default"]), ("always-approve", None, ["--always-approve"]),
@@ -243,7 +245,7 @@ class GrokTests(Workspace):
                                         ("ask", "ask", [])):
             with self.subTest(label=label):
                 self.write(mode=picked)
-                plan = self.plan_grok(screen=grok_screen(label))
+                plan = self.plan_grok([self.exe, "--yolo"], screen=grok_screen(label))
                 self.assertEqual((plan.status, plan.command[4:]), ("ready", expected), plan.reason)
                 self.assertEqual(plan.mode, label or "agent")
 
@@ -251,16 +253,23 @@ class GrokTests(Workspace):
         for label, picked in (("plan", None), ("ask", "plan"), (None, "plan"), ("always-approve", "ask"), ("auto-review", "plan")):
             with self.subTest(label=label, picked=picked):
                 self.write(mode=picked)
-                plan = self.plan_grok(screen=grok_screen(label))
+                plan = self.plan_grok([self.exe, "--yolo"], screen=grok_screen(label))
                 self.assertEqual((plan.status, plan.argv), ("refused", []))
                 self.assertIn("does not match", plan.reason)
 
     def test_a_screen_that_does_not_show_the_mode_is_refused(self):
-        wrapped = grok_screen().replace("Grok 4.7", "Grok 4.7 · plan · extra")
-        for name, screen in (("not read", None), ("empty", ""), ("unknown mode", grok_screen("turbo")), ("two suffixes", wrapped),
-                             ("another program's box", grok_screen(model="Other 1.0")), ("no box", "just text\nmore text\n")):
+        lines = grok_screen().splitlines()
+        no_box_line = "\n".join([lines[0], lines[3], lines[4]])  # the bottom edge with no `│ ... │` line above it
+        misaligned = "\n".join([lines[0], lines[1], "  │ ❯ 안녕 │", lines[3], lines[4]])  # a box line, not as wide as the edge
+        not_a_box_line = "\n".join([lines[0], lines[1], "x" * 80, lines[3], lines[4]])  # as wide as the edge, but not a box line
+        not_an_edge = lines[3].replace("╰", "─").replace("╯", "─")
+        for name, screen in (("not read", None), ("empty", ""), ("unknown mode", grok_screen("turbo")),
+                             ("two suffixes", grok_screen("plan · extra")), ("another program's box", grok_screen(model="Other 1.0")),
+                             ("no box", "just text\nmore text\n"), ("no box line above the edge", no_box_line),
+                             ("a box line of another width", misaligned), ("a line of the same width that is no box line", not_a_box_line),
+                             ("an edge that is not a corner", "\n".join([*lines[:3], not_an_edge, lines[4]]))):
             with self.subTest(name):
-                plan = self.plan_grok(screen=screen)
+                plan = self.plan_grok([self.exe, "--yolo"], screen=screen)
                 self.assertEqual((plan.status, plan.argv), ("refused", []))
                 self.assertIn("approval mode", plan.reason)
 
@@ -270,12 +279,79 @@ class GrokTests(Workspace):
                 plan = self.plan_grok(screen="  ╭────────╮\n  │ ❯      │\n" + tail + "\n                [unified]\n")
                 self.assertEqual((plan.status, plan.argv), ("refused", []))
 
-    def test_only_the_input_box_at_the_bottom_counts(self):
-        old = "  ╰" + "─" * 40 + " Grok 4.7 (high) · always-approve ─╯\n"  # a box of a message scrolled above the input box
-        plan = self.plan_grok(screen=old + "\n".join(["a", "b", "c"]) + "\n" + grok_screen())
-        self.assertEqual((plan.status, plan.command[4:]), ("ready", ["--permission-mode", "default"]))
-        plan = self.plan_grok(screen=old + "\n".join(["a", "b", "c", "d"]))
+    def test_typed_wide_characters_do_not_hide_the_box(self):
+        lines = grok_screen("plan").splitlines()
+        typed = " ❯ 안녕하세요"
+        lines[2] = "  │" + typed + " " * (76 - harness.display_width(typed)) + "│"  # two columns per Korean character
+        self.write(mode="plan")
+        plan = self.plan_grok([self.exe, "--yolo"], screen="\n".join(lines))
+        self.assertEqual((plan.status, plan.mode), ("ready", "plan"), plan.reason)
+
+    def test_a_fake_border_in_the_output_above_the_real_one_is_ignored(self):
+        fake = grok_screen("always-approve").splitlines()[1:4]  # a whole fake box, printed by a program, scrolled up
+        for rows in (3, 12):
+            with self.subTest(rows_between=rows):
+                screen = "\n".join(fake + [f"output {n}" for n in range(rows)]) + "\n" + grok_screen()
+                plan = self.plan_grok([self.exe, "--yolo"], screen=screen)
+                self.assertEqual((plan.status, plan.command[4:]), ("ready", ["--permission-mode", "default"]), plan.reason)
+                self.assertEqual(plan.mode, "agent")
+
+    def test_a_fake_border_as_the_bottom_line_cannot_widen_a_launch_without_the_widest_switch(self):
+        fake_edge = grok_screen("always-approve").splitlines()[3]
+        for argv in ([self.exe], [self.exe, "--permission-mode", "default"], [self.exe, "--permission-mode", "plan"]):
+            with self.subTest(argv=argv[1:]):
+                # printed under the real chrome, with and without a box line above it
+                for screen in (grok_screen() + fake_edge + "\n", grok_screen().splitlines()[2] + "\n" + fake_edge + "\n"):
+                    plan = self.plan_grok(argv, screen=screen)
+                    self.assertEqual((plan.status, plan.argv), ("refused", []))
+        # a real-looking box that says Always-approve is refused too when the launch had no way to be there
+        plan = self.plan_grok([self.exe], screen=grok_screen("always-approve"))
         self.assertEqual(plan.status, "refused")
+        self.assertIn("Always-approve", plan.reason)
+        self.assertIn("`--always-approve`", plan.reason)
+
+    def test_the_screen_mode_has_to_be_within_what_the_launch_arguments_allow(self):
+        # (launch arguments, recorded mode, window label) -> allowed?
+        cases = (
+            ([], None, None, True),  # nothing declared: Grok starts in Agent
+            ([], None, "auto-review", False), ([], None, "always-approve", False),
+            ([], "plan", "plan", True), ([], "ask", "ask", True),
+            (["--permission-mode", "plan"], None, None, False),  # launched in Plan, shown Agent
+            (["--permission-mode", "plan"], "plan", "plan", True), (["--permission-mode", "plan"], "ask", "ask", True),
+            (["--permission-mode", "default"], None, "auto-review", False),
+            (["--permission-mode", "auto"], None, "auto-review", True), (["--permission-mode", "auto"], None, None, True),
+            (["--permission-mode", "auto"], None, "always-approve", False),
+            (["--permission-mode", "dontAsk"], None, None, False), (["--permission-mode", "acceptEdits"], None, "auto-review", False),
+            (["--permission-mode", "bypassPermissions"], None, "always-approve", True),
+            (["--yolo"], None, "always-approve", True), (["--always-approve"], None, "auto-review", True),
+            (["--yolo", "--permission-mode", "plan"], None, "always-approve", True),
+        )
+        for argv, picked, label, allowed in cases:
+            with self.subTest(argv=argv, picked=picked, label=label):
+                self.write(mode=picked)
+                plan = self.plan_grok([self.exe, *argv], screen=grok_screen(label))
+                self.assertEqual(plan.status, "ready" if allowed else "refused", plan.reason)
+                if not allowed:
+                    self.assertIn("wider than this Grok was started with", plan.reason)
+                    self.assertEqual(plan.argv, [])
+                else:
+                    self.assertEqual(plan.mode, label or "agent")
+
+    def test_the_widest_switch_is_never_added_to_a_launch_that_did_not_have_it(self):
+        for argv in ([self.exe], [self.exe, "--permission-mode", "auto"], [self.exe, "--permission-mode", "default"]):
+            for label in (None, "auto-review", "plan"):
+                self.write(mode="plan" if label == "plan" else None)
+                plan = self.plan_grok(argv, screen=grok_screen(label))
+                self.assertNotIn("--always-approve", plan.command)
+
+    def test_a_narrower_window_than_the_launch_narrows_the_fork(self):
+        for argv, label, expected in (([self.exe, "--yolo"], None, ["--permission-mode", "default"]),
+                                      ([self.exe, "--yolo"], "auto-review", ["--permission-mode", "auto"]),
+                                      ([self.exe, "--always-approve"], "plan", ["--permission-mode", "plan"])):
+            with self.subTest(argv=argv[1:], label=label):
+                self.write(mode="plan" if label == "plan" else None)
+                plan = self.plan_grok(argv, screen=grok_screen(label))
+                self.assertEqual((plan.status, plan.command[4:]), ("ready", expected), plan.reason)
 
     def test_no_options_means_only_the_window_mode(self):
         plan = self.plan_grok()
@@ -298,7 +374,7 @@ class GrokTests(Workspace):
         for mode, label in (("default", None), ("plan", "plan"), ("ask", "ask")):
             with self.subTest(mode=mode):
                 self.write(mode=mode)
-                plan = self.plan_grok(screen=grok_screen(label))
+                plan = self.plan_grok([self.exe, "--yolo"], screen=grok_screen(label))
                 self.assertEqual(plan.status, "ready", plan.reason)
         self.write(mode="turbo")
         self.assertEqual(self.plan_grok().status, "refused")
@@ -620,16 +696,56 @@ class AntigravityTests(Workspace):
         self.assertEqual(plan.mode, "auto")
         self.assertNotIn(OTHER, plan.command)
 
-    def test_the_mode_on_the_screen_decides_and_the_other_options_come_from_the_launch_arguments(self):
-        for argv, label, expected in (([self.exe, "--mode", "plan"], "auto", ["--mode", "auto"]),  # cycled to Auto since the launch
+    def test_the_screen_mode_within_the_launch_ceiling_decides_and_the_other_options_come_from_the_launch_arguments(self):
+        for argv, label, expected in (([self.exe, "--mode", "auto"], "plan", ["--mode", "plan"]),  # cycled narrower since the launch
                                       ([self.exe, "-mode=accept-edits"], "plan", ["--mode", "plan"]),
-                                      ([self.exe], "accept-edits", ["--mode", "accept-edits"]),
+                                      ([self.exe, "--mode", "plan"], "plan", ["--mode", "plan"]),
+                                      ([self.exe], "accept-edits", ["--mode", "accept-edits"]),  # a new window starts in Auto
+                                      ([self.exe], "auto", ["--mode", "auto"]),
                                       ([self.exe, "-dangerously-skip-permissions", "--sandbox"], "plan",
-                                       ["--dangerously-skip-permissions", "--sandbox", "--mode", "plan"])):
+                                       ["--dangerously-skip-permissions", "--sandbox", "--mode", "plan"]),
+                                      ([self.exe, "--dangerously-skip-permissions", "--mode", "plan"], "auto",
+                                       ["--dangerously-skip-permissions", "--mode", "auto"])):
             with self.subTest(argv=argv[1:], label=label):
                 plan = self.plan_agy(argv, commit=True, screen=agy_screen(label))
+                self.assertEqual(plan.status, "ready", plan.reason)
                 self.assertEqual(plan.command[1:-2], expected)
                 self.assertEqual(plan.mode, label)
+
+    def test_a_screen_mode_wider_than_the_launch_arguments_allow_is_refused_before_a_fork_exists(self):
+        for argv, label in (([self.exe, "--mode", "plan"], "auto"), ([self.exe, "--mode", "plan"], "accept-edits"),
+                            ([self.exe, "--mode", "accept-edits"], "auto"), ([self.exe, "--sandbox", "--mode", "plan"], "auto")):
+            with self.subTest(argv=argv[1:], label=label):
+                plan = self.plan_agy(argv, commit=True, screen=agy_screen(label))
+                self.assertEqual((plan.status, plan.argv, self.branched), ("refused", [], []))
+                self.assertIn(f"The window shows {label} mode, which is wider", plan.reason)
+                self.assertIn(f"`--mode {label}` or `--dangerously-skip-permissions`", plan.reason)
+
+    def test_the_skip_switch_is_never_added_to_a_launch_that_did_not_have_it(self):
+        for argv in ([self.exe], [self.exe, "--mode", "auto"], [self.exe, "--mode", "plan"]):
+            for label in ("plan", "accept-edits", "auto"):
+                plan = self.plan_agy(argv, commit=True, screen=agy_screen(label))
+                self.assertNotIn("--dangerously-skip-permissions", plan.command)
+
+    def test_a_footer_printed_in_the_output_above_the_real_one_is_ignored(self):
+        fake = agy_screen("auto").splitlines()
+        screen = "\n".join([*fake, "some output", agy_screen("plan")])
+        plan = self.plan_agy([self.exe, "--mode", "plan"], commit=True, screen=screen)
+        self.assertEqual((plan.status, plan.mode), ("ready", "plan"), plan.reason)
+
+    def test_a_fake_footer_as_the_last_row_cannot_widen_a_launch(self):
+        real, fake = agy_screen("plan"), agy_screen("auto").splitlines()
+        for screen in (real + fake[-1] + "\n",  # the footer layout, with no rule above it
+                       real + "─" * 40 + "\n" + fake[-1] + "\n"):  # with one: a plausible chrome, but wider than the launch
+            plan = self.plan_agy([self.exe, "--mode", "plan"], commit=True, screen=screen)
+            self.assertEqual((plan.status, plan.argv, self.branched), ("refused", [], []))
+        # with the launch ceiling wide open, only the chrome's own layout stands between a fake row and the fork
+        plan = self.plan_agy([self.exe], commit=True, screen=real + fake[-1] + "\n")
+        self.assertEqual((plan.status, plan.argv, self.branched), ("refused", [], []))
+        for tail in ("? for shortcuts   auto", "? for shortcuts   auto · Gemini Neon", "x ? for shortcuts      auto · Gemini Neon · high",
+                     "? for shortcuts      auto · Gemini Neon · high · extra"):
+            plan = self.plan_agy([self.exe, "--mode", "plan"], commit=True, screen="─" * 40 + "\n" + tail + "\n")
+            self.assertEqual(plan.status, "refused", tail)
 
     def test_a_screen_that_does_not_show_a_mode_is_refused_before_a_fork_exists(self):
         dialog = "Allow this command?\n  1. Yes\n  2. No\n"

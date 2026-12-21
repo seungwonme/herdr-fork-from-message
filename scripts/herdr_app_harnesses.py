@@ -29,6 +29,7 @@ import shutil
 import sqlite3
 import tempfile
 import time
+import unicodedata
 from typing import Any, Callable, Mapping, Sequence
 
 from agent_contracts import ContractError, fork_launch, safe_launch_flags
@@ -226,7 +227,8 @@ GROK_MODES = ("default", "plan", "ask")
 # The window shows its mode in the input box's bottom border: `Grok 4.7 (high) · plan`. Only plan and ask are recorded for
 # the session (`grok-picked-mode`); Agent, Auto-review and Always-approve are not, so the screen is the only evidence.
 # Border suffix -> (the recorded mode it has to agree with, the options that give the fork the same mode).
-GROK_BORDER = re.compile(r"─ (?P<title>[^─│╭╮╰╯]+?) ─╯$")
+GROK_BOTTOM = re.compile(r"\s*╰─+ (?P<title>[^─│╭╮╰╯]+?) ─╯")
+GROK_BOX_LINE = re.compile(r"\s*│.*│")
 GROK_WINDOW: dict[str | None, tuple[str, list[str]]] = {
     None: ("default", ["--permission-mode", "default"]),  # no suffix: Agent
     "always-approve": ("default", ["--always-approve"]),
@@ -234,22 +236,46 @@ GROK_WINDOW: dict[str | None, tuple[str, list[str]]] = {
     "plan": ("plan", ["--permission-mode", "plan"]),
     "ask": ("ask", []),  # no flag selects Ask: the fork keeps the recorded mode
 }
+# How wide a window mode is: Plan and Ask (read-only) < Agent < Auto-review < Always-approve.
+GROK_RANK: dict[str | None, int] = {"plan": 0, "ask": 0, None: 1, "auto-review": 2, "always-approve": 3}
+GROK_SHOWN = {None: "Agent", "plan": "Plan", "ask": "Ask", "auto-review": "Auto-review", "always-approve": "Always-approve"}
+# `--permission-mode` values, by the rank of the window mode they start. The two Claude-style names Grok accepts that it
+# does not show in the window (acceptEdits, dontAsk) are rated no wider than they could be, so the ceiling is never raised.
+GROK_LAUNCH_RANK = {"plan": 0, "dontAsk": 0, "default": 1, "acceptEdits": 1, "auto": 2, "bypassPermissions": 3}
+GROK_ALLOW_BY = {None: "`--permission-mode default`", "auto-review": "`--permission-mode auto`", "always-approve": "`--always-approve`"}
+
+
+def display_width(text: str) -> int:
+    return sum(0 if unicodedata.combining(char) else 2 if unicodedata.east_asian_width(char) in "WF" else 1 for char in text)
 
 
 def grok_window_mode(screen: str | None) -> str | None:
-    """The window's mode label from the screen (None is Agent), or a refusal."""
+    """The window's mode label from the screen (None is Agent), or a refusal.
+
+    Only the input box's own bottom edge counts: a line that starts with `╰` and ends with `╯`, right under a `│ ... │` box
+    line of the same width, within the last rows of the screen. The same words in a message above it do not."""
     if screen is None:
         raise Refused("The Grok pane's screen was not read, so its current approval mode cannot be copied. Nothing was started")
-    for line in last_lines(screen, 3):
-        found = GROK_BORDER.search(line)
-        if found:
-            parts = found["title"].split(" · ")
-            if ("…" not in found["title"] and parts[0].startswith("Grok") and len(parts) <= 2
-                    and (len(parts) == 1 or parts[1] in GROK_WINDOW)):
-                return parts[1] if len(parts) == 2 else None
-            break
-    raise Refused("The Grok pane's approval mode cannot be read from its screen (a dialog may be open, or it is a mode this "
-                  "fork does not know). Nothing was started")
+    lines = [line.rstrip() for line in screen.splitlines() if line.strip()]
+    for index in range(len(lines) - 1, max(len(lines) - 4, 0), -1):  # the bottom-most edge decides; a box line has to sit above
+        found = GROK_BOTTOM.fullmatch(lines[index])
+        if found is None:
+            continue
+        parts = found["title"].split(" · ")
+        if (GROK_BOX_LINE.fullmatch(lines[index - 1]) and display_width(lines[index - 1]) == display_width(lines[index])
+                and "…" not in found["title"] and parts[0].startswith("Grok") and len(parts) <= 2
+                and (len(parts) == 1 or parts[1] in GROK_WINDOW)):
+            return parts[1] if len(parts) == 2 else None
+        break
+    raise Refused("The Grok pane's approval mode cannot be read from its screen (a dialog may be open, it is a mode this "
+                  "fork does not know, or the input box is not intact). Nothing was started")
+
+
+def grok_ceiling(options: Sequence[str]) -> int:
+    """The widest window mode the launch arguments allow. Without any, Grok starts in Agent."""
+    ranks = [3 if item == "--always-approve" else GROK_LAUNCH_RANK[options[index + 1]]
+             for index, item in enumerate(options) if item in ("--always-approve", "--permission-mode")]
+    return max(ranks) if ranks else 1
 
 
 def plan_grok(process: Mapping[str, Any], list_paths: Callable[[int], list[str]], start_time: Callable[[int], str],
@@ -309,10 +335,15 @@ def plan_grok(process: Mapping[str, Any], list_paths: Callable[[int], list[str]]
         raise Refused("The Grok window's mode does not match the mode saved for its session, so it cannot be copied. "
                       "Nothing was started")
     argv = list(process["argv"])
+    declared = launch_permission_options("grok", argv)
+    # The screen is partly program output, so it only narrows: a window mode wider than the launch arguments allow is refused,
+    # and the widest switch is never added to a launch that did not have it.
+    if GROK_RANK[label] > grok_ceiling(declared):
+        raise Refused(f"The window shows {GROK_SHOWN[label]}, which is wider than this Grok was started with. Start Grok with "
+                      f"{GROK_ALLOW_BY[label]} to allow it. Nothing was started")
     launch = fork_launch("grok", session, argv, {}, read_only=False, bridge=ROOT / "scripts/runtime_bridge.ts",
                          omp_overlay=ROOT / "scripts/read-only-omp.yml")
-    options = [*without_options(launch_permission_options("grok", argv), ("--always-approve",), ("--permission-mode",)),
-               *mode_options]
+    options = [*without_options(declared, ("--always-approve",), ("--permission-mode",)), *mode_options]
     command = [absolute_program(process, "Grok", executable, env, same_file=True), *launch.argv[1:], *options]
     shown = label or "agent"
     note = f"approval mode copied from the window: {shown}; the other permission options come from the launch arguments"
@@ -472,20 +503,32 @@ def plan_cursor(process: Mapping[str, Any], state: Any, list_paths: Callable[[in
 AGY_PRESENCE = re.compile(rf"^(?P<home>/.+)/presence/(?P<id>{UUID_RE})\.lock$")
 # Shift+Tab cycles Auto, Plan, (nothing shown), Accept-edits. The mode is not stored in the conversation; the footer's right
 # side shows it: `auto · Gemini Neon · high`. The stop with no label cannot be selected with `--mode`.
-AGY_FOOTER = re.compile(r"^\s*\?\s+for shortcuts\s{2,}(?:(?P<mode>auto|plan|accept-edits) · )?[^·]+ · [A-Za-z]+$")
+AGY_FOOTER = re.compile(r"\s*\?\s+for shortcuts\s{2,}(?:(?P<mode>auto|plan|accept-edits) · )?[^·]+ · [A-Za-z]+")
+AGY_RULE = re.compile(r"\s*─{10,}")
+AGY_RANK = {"plan": 0, "accept-edits": 1, "auto": 2}  # a new Antigravity window starts in Auto (1.5.26, 1.6.1)
 
 
 def agy_window_mode(screen: str | None) -> str:
+    """The window's mode from the footer: the last row of the screen, right under the rule above it."""
     if screen is None:
         raise Refused("The Antigravity pane's screen was not read, so its current mode cannot be copied. Nothing was started")
-    lines = last_lines(screen, 1)
-    found = AGY_FOOTER.match(lines[0]) if lines else None
+    lines = last_lines(screen, 2)
+    found = AGY_FOOTER.fullmatch(lines[-1]) if len(lines) == 2 and AGY_RULE.fullmatch(lines[0]) else None
     if found is None:
-        raise Refused("The Antigravity pane's mode cannot be read from its screen (a dialog may be open). Nothing was started")
+        raise Refused("The Antigravity pane's mode cannot be read from its screen (a dialog may be open, or the footer is not "
+                      "intact). Nothing was started")
     if found["mode"] is None:
         raise Refused("This Antigravity window shows no mode label (press Shift+Tab to pick auto, plan or accept-edits): a "
                       "window with no label cannot be started on a fork. Nothing was started")
     return found["mode"]
+
+
+def agy_ceiling(options: Sequence[str]) -> int:
+    """The widest mode the launch arguments allow: any with the skip switch, else the `--mode` given, else the default."""
+    if "--dangerously-skip-permissions" in options:
+        return max(AGY_RANK.values())
+    given = [AGY_RANK[options[index + 1]] for index, item in enumerate(options) if item == "--mode"]
+    return max(given) if given else AGY_RANK["auto"]
 
 
 def agy_fork(program: str, source: str, *, cwd: str, environment: Mapping[str, str]) -> str:
@@ -526,7 +569,12 @@ def plan_agy(process: Mapping[str, Any], list_paths: Callable[[int], list[str]],
     argv = list(process["argv"])
     flags = safe_launch_flags("agy", argv)
     mode = agy_window_mode(screen)
-    options = [*without_options(launch_permission_options("agy", argv), (), ("--mode",)), "--mode", mode]
+    declared = launch_permission_options("agy", argv)
+    # The screen is partly program output, so it only narrows (see plan_grok).
+    if AGY_RANK[mode] > agy_ceiling(declared):
+        raise Refused(f"The window shows {mode} mode, which is wider than this Antigravity was started with. Start it with "
+                      f"`--mode {mode}` or `--dangerously-skip-permissions` to allow it. Nothing was started")
+    options = [*without_options(declared, (), ("--mode",)), "--mode", mode]
     # `agy` is a wrapper that starts the program by its full path; started directly, the program has its full path too.
     program = absolute_program(process, "Antigravity") if os.path.isabs(str(process["argv"][0])) else absolute_program(
         {"argv": [executable]}, "Antigravity")
