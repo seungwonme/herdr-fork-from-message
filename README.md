@@ -11,7 +11,7 @@ are recognized but safely rejected, not silently resumed.
 
 This repository has two front ends for the same rules: the Herdr **TUI plugin**
 (everything below until "Herdr desktop app") and a mod for the **Herdr desktop
-app** (`herdr-app/`, Claude Code and Codex only).
+app** (`herdr-app/`: Claude Code, Codex, Grok, Cursor Agent and Antigravity).
 
 The parent receives no keystrokes or automatic child replies. Native bookkeeping
 can still append fork metadata, notably Copilot's source `session.info` fork event.
@@ -24,7 +24,7 @@ Both panels share files; a conversation fork is **not a Git worktree**.
 | --- | --- | --- |
 | Claude Code 2.1.310 | Native | Trusted Herdr ID; explicit new UUID |
 | Codex 0.164.0 | Native | Trusted Herdr ID; child identity can remain pending until a new prompt |
-| Grok 1.0.92 | Native | `grok --resume ID --fork-session --session-id NEW`; trusted Herdr ID. Provider E2E unverified |
+| Grok 1.0.92 | Native | `grok --resume ID --fork-session`; trusted Herdr ID. Grok chooses the child ID: 2.0.25 rejects `--session-id` together with `--fork-session`, and the plugin does not pass it. TUI provider E2E unverified (the app path was run on 2.0.25) |
 | OMP 18.16.0 | Native launch contract | Fresh owner bridge; installed CLI flags checked, current provider E2E unverified |
 | Pi 1.3.0 | Verified native fixture | Owner bridge; distinct IDs, all fixture entries inherited, parent ID unchanged |
 | OMO 5.1.46 | Verified native fixture | Owner bridge; original OMO launcher/config roots/extensions retained, not replaced by Pi |
@@ -101,8 +101,8 @@ python3 scripts/fork_from_message.py --session default --pane <pane-id> --no-foc
 
 The desktop app (`herdr-app`, terminals hosted by herdr-core `hc`) has no plugin
 API and none of the `HERDR_*` context the TUI plugin relies on. The `panel-fork` mod
-in `herdr-app/mods/panel-fork/` does the same job there: with a Claude Code or Codex
-pane focused, one key press opens a native fork of that conversation in a new pane
+in `herdr-app/mods/panel-fork/` does the same job there: with a Claude Code, Codex, Grok,
+Cursor Agent or Antigravity pane focused, one key press opens a fork of that conversation in a new pane
 to the right, in the source session's folder. There is no picker and no dialog.
 A dialog appears only when the fork is refused, and it states the reason.
 
@@ -111,22 +111,43 @@ A dialog appears only when the fork is refused, and it states the reason.
 | Claude Code | Native fork | `~/.claude/sessions/<pid>.json` of the foreground process (checked against the process start time, `interactive` kind, `idle` status and an existing transcript) |
 | Codex | Native fork | The `thread-writer-locks/<thread>.lock` files the foreground process holds open (`lsof`), accepted only when exactly one root thread is held |
 | Plain `codex` with no thread held | Native picker, reported as `awaiting_selection` | Same rule as the TUI fallback |
+| Grok 2.0.25 | Native fork: `grok --resume ID --fork-session` | The row of `~/.grok/active_sessions.json` for the process (pid and start stamp must match, same folder), confirmed by the one `agent-host/session-leases/<session>.lock` the process holds open. The child ID is chosen by Grok (`--session-id` cannot be combined with `--fork-session` in 2.0.25) |
+| Cursor Agent 2026.12.04 | Store snapshot, then `cursor-agent --resume NEW_ID` | The one `chats/<workspace>/<chat>/store.db` the process holds open (`lsof`). The copy is the TUI plugin's `cursor_store.py` |
+| Antigravity 1.5.26, 1.6.1 | Protocol fork: `agy acp` `session/fork`, then `agy --conversation NEW_ID` | The one `presence/<conversation>.lock` the process holds open |
 | Every other harness | Refused before any pane exists | Their identity needs the TUI integration or the owner bridge, which the app does not provide |
+
+Grok, Cursor Agent and Antigravity are told apart by the program the kernel started (`lsof`
+`txt`), never by `argv[0]`: `~/.local/bin/cursor-agent` can be a link to Grok's binary. The fork
+command starts the same absolute path the source was started from, never a bare name.
+The newest session of the folder is never used as a guess; a process that holds several
+sessions (`/new`, `/resume`, sub-agents) is refused for Grok and Antigravity (and Cursor, which releases the old chat
+when it switches).
 
 The launch arguments of the source (`--resume ID`) are never used as the fork source:
 they go stale after `/clear`, `/resume` and account copies. The source must report
-`idle` or `done`; `working` and `blocked` sources are refused and receive no input.
+`idle` or `done`; `working` and `blocked` sources are refused and receive no input. The app reports no state
+for Cursor Agent, so its screen decides: a braille spinner line above the input box (`⠠⠛ Running`) means a turn is
+running, and an input box that is not there (an approval prompt) is not idle either. A chat whose files were written in the
+last 5 seconds is also treated as working. The files alone are not enough: they stayed untouched for 30 seconds
+of a 35 second shell command. The mod reads the screen again just before the copy is made.
 
 How it works. `main.js` is thin. It reads the focused terminal with the app's own
-`hc(["get", ...])`, runs `scripts/herdr_app_fork.py plan --snapshot-json ...` through `exec()`
+`hc(["get", ...])` and the last lines of its screen with `hc(["read", ...])`, runs
+`scripts/herdr_app_fork.py plan --snapshot-json ... --screen=...` through `exec()`
 and receives a plan: refused with a reason, or the exact command to start. It re-reads
 the terminal, and if the process, its arguments, its state and the focus still match it
-runs `pane.split {pane, direction: "right", argv}`. The engine reuses `agent_contracts`
+runs `pane.split {pane, direction: "right", argv}`. A plan that took its mode from the screen (Grok, Antigravity) is
+made again from the screen as it is then, and the fork starts only if the mode is the same. A Cursor or Antigravity fork needs a copy first:
+the plan says `commit_required` without making it, and only after that second check does the mod call
+the engine again with `--commit`, which copies the chat or branches the conversation and returns the command.
+`plan` alone never writes anything, so it is safe to run against a real terminal. The engine reuses `agent_contracts`
 and `harness_identity`, so the TUI and the app share launch-option and product rules.
 The app has no folder argument for `pane.split`, so the command is wrapped as
 `/bin/sh -c 'cd "$0" && exec "$@"' <folder> <agent command>`.
 
 Native commands. Claude: `claude --resume SOURCE_ID --fork-session --model ... --session-id NEW_ID`.
+Grok: `/path/to/grok --resume SOURCE_ID --fork-session --model ...`. Cursor Agent: `/path/to/cursor-agent --resume NEW_ID`.
+Antigravity: `/path/to/antigravity --conversation NEW_ID`.
 Codex: `codex --no-daemon fork SOURCE_ID --model ... --profile ...`. The engine's
 allowlisted launch options are copied (see "Native launches"): `--model`/`--effort` for Claude,
 `--model`/`--profile` for Codex. `--no-daemon` is always added to Codex, as the app starts it.
@@ -163,7 +184,21 @@ rather than guessed. The code is `claude_permission_flags` and
 | Harness | Recorded value (newest wins) | Passed to the fork |
 | --- | --- | --- |
 | Claude Code | `permissionMode` of the newest `type: "user"` or `type: "permission-mode"` transcript entry, in file order. One of `default`, `acceptEdits`, `plan`, `auto`, `dontAsk`, `bypassPermissions`; anything else is refused | `--permission-mode <recorded>`, plus `--allow-dangerously-skip-permissions` only when it is on the source's launch arguments. Entry older than the process start, no entry, or timestamps unreadable: the `--permission-mode` on the launch arguments, if any (an unknown value is refused); with none, no `--permission-mode` and the fork uses your configured default (refused when the timestamps are unreadable) |
+| Grok | The window's mode from the bottom edge of its input box (`Grok 4.7 (high) · plan`): no suffix is Agent, otherwise `always-approve`, `auto-review`, `plan` or `ask`. The mod reads the screen (`hc read`); only a line that starts with `╰`, ends with `╯`, sits right under a `│ ... │` box line of the same width and is among the last rows counts, so the same words printed in a message do not. Only Plan and Ask are also recorded for the session (`grok-picked-mode`); the two must agree or the fork is refused. **The screen is used only within the launch ceiling** (below) | `--always-approve`, `--permission-mode auto`, `--permission-mode default` (Agent) or `--permission-mode plan`; Ask has no flag, and Grok's own `--fork-session` keeps the recorded mode. They replace the `--always-approve`/`--yolo`/`--permission-mode` on the launch arguments. `--sandbox`, `--allow`, `--deny`, `--tools` and `--disallowed-tools` are copied from the launch arguments (a missing or unknown value is refused). Grok itself may save a mode switch made in a window (Shift+Tab) to `[ui] permission_mode` in `~/.grok/config.toml`; starting a fork with `--permission-mode` or `--always-approve` did not change that file in tests |
+| Cursor Agent | The chat's store metadata: `mode` (`default`, `plan`, `debug`, `search`; anything else is refused) travels with the copy, and a resumed chat opens in it. `isRunEverything` and `approvalMode` (`allowlist`, `unrestricted`, `auto-review`) say the approval state | The metadata follows `/run-everything` and `/auto-review` in the window at once. `--force` for Run Everything, `--auto-review` for Auto-review. No option can narrow the `approvalMode` configured in `~/.cursor/cli-config.json`: a chat in command approval (allowlist) is refused unless the configuration is allowlist too, and an Auto-review chat is refused when the configuration is `unrestricted` (`--auto-review` was observed to open Run Everything there). `--sandbox enabled\|disabled` and `--approve-mcps` are copied from the launch arguments |
+| Antigravity | The window's mode from the right side of the footer (`auto · Gemini Neon · high`, also `plan` and `accept-edits`). The mod reads the screen (`hc read`); the footer has to be the last row, right under the rule above it, in exactly that layout. The conversation file does not record the mode (a Shift+Tab change leaves it byte-identical). The Shift+Tab stop that shows no mode label cannot be started with `--mode`, so it is refused, as is a screen that is not read or shows a dialog. **The screen is used only within the launch ceiling** (below) | `--mode auto\|plan\|accept-edits` from the screen, replacing the `--mode` on the launch arguments. `--dangerously-skip-permissions` and `--sandbox` are copied from the launch arguments, in `-x` and `--x` spellings. The mode is checked before the conversation is branched |
 | Codex | `approval_policy` and `sandbox_policy.type` of the newest `turn_context` rollout entry (`on-request`/`never`, `read-only`/`workspace-write`/`danger-full-access`; anything else is refused) | `--ask-for-approval` and `--sandbox` with those values, always, even when the source was launched without permission options: it may have relied on the Codex configuration and been narrowed in the session (`/approvals`), and the fork would otherwise start at the configured, possibly wider, policy. `--dangerously-bypass-approvals-and-sandbox` only when it is on the launch arguments and the recorded policy is still `never` plus `danger-full-access` (full access is otherwise passed as the two values). No recorded turn: the `--ask-for-approval` and `--sandbox` values on the launch arguments, if any (an unknown value is refused, the bypass switch is not passed); with none, nothing and the fork reads the Codex configuration |
+
+**Launch ceiling for modes read from the screen (Grok, Antigravity).** Screen text is partly program output, so it can only narrow
+a fork, never widen it. The launch arguments are the ceiling. With the harness's widest switch on them (Grok `--always-approve`
+or `--yolo`, Antigravity `--dangerously-skip-permissions`) any window mode is within it. Without it, the window mode may not be
+wider than the mode the launch arguments declare, or the harness default when they declare none, in this order: Grok Plan and Ask
+(equal) < Agent < Auto-review < Always-approve (`--permission-mode default|acceptEdits` count as Agent, `plan|dontAsk` as Plan,
+`auto` as Auto-review, `bypassPermissions` as Always-approve; with none, Grok starts in Agent); Antigravity `plan` < `accept-edits` < `auto`
+(a new window starts in `auto`; a `--mode` on the arguments sets the ceiling). A wider window is refused with the mode it showed and the
+launch option that would allow it, for example a Grok started without `--always-approve` whose box says Always-approve. The widest switch is
+never added to a launch that did not have it. A Grok started plainly whose configuration makes it open in another mode is
+therefore refused, not guessed; start it with the option.
 
 A recorded `bypassPermissions` is passed on only if the source was launched with `--allow-dangerously-skip-permissions`
 or `--permission-mode bypassPermissions`; otherwise the fork is refused, because that mode cannot be verified.
@@ -183,7 +218,7 @@ A `window` overlay does not take the keyboard or dim the screen.
 Requires the Herdr app with herdr-core 0.1.23+ (`herdr-app --version`), Python 3.10+
 (the mod tries `/opt/homebrew/bin/python3`, `/usr/local/bin/python3`, `python3`, then
 `/usr/bin/python3`; macOS's own `python3` may be 3.9 and then refuses with that reason),
-and `/usr/sbin/lsof` for Codex.
+and `/usr/sbin/lsof` for Codex, Grok, Cursor Agent and Antigravity.
 
 ```sh
 git clone https://github.com/seungwonme/herdr-fork-from-message.git ~/.agents/plugins/herdr-fork-from-message
@@ -207,7 +242,8 @@ The mod also adds a command palette entry. To remove it, delete
 
 ### Limits
 
-- Claude Code and Codex only, on this computer. Remote machines (`machine/t7` addresses) are refused.
+- Claude Code, Codex, Grok, Cursor Agent and Antigravity only, on this computer. Remote machines (`machine/t7` addresses) are refused.
+  Pi, OMP, OMO, OpenCode, Copilot and Hermes are refused (see the harness table).
 - Codex keeps an earlier thread's lock for a few minutes after `/new`, `/resume` or a sub-agent
   spawn. While the process holds several root threads the live one is not provable, so the fork
   is refused (or opens the picker for a plain `codex`) rather than guessing.
@@ -219,11 +255,24 @@ The mod also adds a command palette entry. To remove it, delete
 - The new pane runs the agent as its own process, so closing the agent closes that pane.
   Codex's "Hooks need review" dialog, when your Codex configuration has an untrusted hook,
   appears in the fork as in any new Codex process. The fork never answers it.
+- Grok's fork closes nothing in the source, but a Grok that has run `/new`, `/resume` or `/fork` in the same window
+  keeps the earlier session's lease, so it holds several and is refused. A Grok whose session is kept by a
+  separate background service holds no lease in the pane's process and is refused.
+- Cursor Agent: the copy is a new chat titled "... (forked)" in Cursor's history. If the pane cannot be
+  split after the copy is made, that chat stays; delete it from Cursor's chat list. A chat is copied from its files
+  while the process has them open: the engine hashes them before and after and discards the copy if they changed.
+- Antigravity: `session/fork` is served by a second `agy acp` process, which can fold the source conversation's
+  write-ahead log into its main file when it closes the file. The bytes change, the content does not (compared
+  table by table in a test run). A fork that fails leaves no pane.
+- Grok's and Antigravity's modes and whether Cursor Agent is working are read from the text on the screen (Grok 2.0.25's box
+  border, Antigravity 1.5.26 and 1.6.1's footer, Cursor Agent 2026.12.04's spinner line and input box). A release that words
+  them differently, or a pane too narrow to show them, is refused, not guessed. Cursor and Grok panes squeezed to a few columns by
+  many splits are refused for the same reason.
 - Both panes share files; a conversation fork is **not a Git worktree**.
 
 ### Verification
 
-`./scripts/check.sh` runs the engine tests (`tests/test_herdr_app_fork.py`), the mod test with a
+`./scripts/check.sh` runs the engine tests (`tests/test_herdr_app_fork.py`, `tests/test_herdr_app_harnesses.py`), the mod test with a
 recorded `herdr` module (`tests/herdr_app_mod.test.ts`) and `herdr-app check` on the mod. The window
 path was exercised on an isolated app instance and core (`HERDR_APP_HOME` plus `HC_SESSION`), never on a
 real window: a fork through `mod.open` of a Claude and a Codex conversation, the source folder, a new
@@ -292,7 +341,7 @@ launch and its identity is checked after child startup. Native paths are:
 
 ```text
 claude --resume ID --fork-session --session-id NEW_ID
-grok --resume ID --fork-session --session-id NEW_ID
+grok --resume ID --fork-session
 cursor --resume NEW_ID
 codex fork ID
 omp --fork PATH
@@ -490,7 +539,7 @@ credentials, global rules, skills, existing hooks or keybindings are deleted.
 - [Copilot fork schema](https://github.com/github/copilot-sdk/blob/v0.2.2/nodejs/src/generated/rpc.ts#L394-L410): omit `toEventId` for all events.
 - [OpenCode session selection](https://github.com/anomalyco/opencode/blob/v2.1.4/packages/cli/src/session-target.ts).
 - [Cursor slash commands](https://cursor.com/docs/cli/reference/slash-commands). Cursor 2026.11.22 still has no `--fork` flag; `/fork` switches the current process.
-- [Grok sessions](https://docs.x.ai/build/features/sessions). Checked against Grok 1.0.92 `--resume --fork-session --session-id`.
+- [Grok sessions](https://docs.x.ai/build/features/sessions). Checked against Grok 1.0.92 `--resume --fork-session`; Grok 2.0.25 rejects `--session-id` with `--fork-session`.
 - [Antigravity conversations](https://antigravity.google/docs/cli/conversations).
 
 [MIT license](LICENSE). Upstream attribution retained.

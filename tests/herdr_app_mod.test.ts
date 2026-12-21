@@ -6,7 +6,7 @@ import { beforeEach, describe, expect, mock, test } from "bun:test";
 type Terminal = {
 	address: string;
 	foreground: { pid: number; argv: string[] };
-	status: { state: string };
+	status: { state: string } | null;
 };
 type Call = [string, ...unknown[]];
 
@@ -15,7 +15,9 @@ const state = {
 	focused: null as { pane: string | null; terminal: string | null } | null,
 	focusedAfter: null as { pane: string | null } | null,
 	terminals: [] as Terminal[],
+	screens: [] as string[],
 	engine: {} as Record<string, unknown>,
+	engines: [] as Record<string, unknown>[],
 	failStart: new Set<string>(),
 	enginePathFile: null as string | null,
 	checking: false,
@@ -52,13 +54,17 @@ mock.module("herdr", () => ({
 	},
 	hc: async (args: string[]) => {
 		state.calls.push(["hc", ...args]);
+		if (args[0] === "read") {
+			return { code: 0, stdout: state.screens.shift() ?? "screen", stderr: "" };
+		}
 		const terminal = state.terminals.shift();
 		return { code: 0, stdout: JSON.stringify(terminal), stderr: "" };
 	},
 	exec: async (command: string, args: string[]) => {
 		state.calls.push(["exec", command, ...args]);
 		if (state.failStart.has(command)) throw new Error("cannot start");
-		return { code: 0, stdout: JSON.stringify(state.engine), stderr: "" };
+		const answer = state.engines.shift() ?? state.engine;
+		return { code: 0, stdout: JSON.stringify(answer), stderr: "" };
 	},
 	run: (name: string, args: unknown) => state.calls.push(["run", name, args]),
 	openOverlay: (spec: unknown) => state.calls.push(["openOverlay", spec]),
@@ -114,6 +120,7 @@ async function start() {
 }
 
 const called = (name: string) => state.calls.filter((call) => call[0] === name);
+const reads = (what: string) => called("hc").filter((call) => call[1] === what);
 
 beforeEach(() => {
 	Object.assign(state, {
@@ -121,7 +128,9 @@ beforeEach(() => {
 		focused: { pane: "p1", terminal: "t9" },
 		focusedAfter: null,
 		terminals: [terminal(), terminal()],
+		screens: [],
 		engine: plan(),
+		engines: [],
 		failStart: new Set<string>(),
 		enginePathFile: null,
 		checking: false,
@@ -155,6 +164,186 @@ describe("panel-fork mod", () => {
 		expect(JSON.parse(engine[5] as string).address).toBe("t9");
 	});
 
+	test("a plan that needs a copy is confirmed first, then committed from the same snapshot", async () => {
+		const ready = plan({
+			argv: [
+				"/bin/sh",
+				"-c",
+				'cd "$0" && exec "$@"',
+				"/work",
+				"agent",
+				"--resume",
+				"NEW",
+			],
+		});
+		state.engine = plan({ status: "commit_required", argv: [] });
+		state.engines = [state.engine, ready];
+		await start();
+		const engines = called("exec");
+		expect(engines.length).toBe(2);
+		expect(engines[0].slice(3)).not.toContain("--commit");
+		expect(engines[1].slice(3)).toContain("--commit");
+		expect(engines[1][5]).toBe(engines[0][5]); // the snapshot the plan was made for
+		// The pane was read again between the plan and the copy.
+		expect(reads("get").length).toBe(2);
+		expect(called("run")).toEqual([
+			[
+				"run",
+				"pane.split",
+				{ pane: "p1", direction: "right", argv: ready.argv },
+			],
+		]);
+	});
+
+	test("a Cursor pane that reports no state is not a changed source", async () => {
+		const cursor = (): Terminal => ({
+			address: "t9",
+			foreground: { pid: 7, argv: ["/opt/homebrew/bin/cursor-agent"] },
+			status: null,
+		});
+		const source = {
+			terminal: "t9",
+			pid: 7,
+			argv: ["/opt/homebrew/bin/cursor-agent"],
+			state: null,
+		};
+		const ready = plan({
+			argv: [
+				"/bin/sh",
+				"-c",
+				'cd "$0" && exec "$@"',
+				"/work",
+				"cursor-agent",
+				"--resume",
+				"NEW",
+			],
+		});
+		state.terminals = [cursor(), cursor()];
+		state.engines = [
+			plan({ status: "commit_required", argv: [], source }),
+			ready,
+		];
+		await start();
+		expect(called("exec").length).toBe(2);
+		expect(called("run")).toEqual([
+			[
+				"run",
+				"pane.split",
+				{ pane: "p1", direction: "right", argv: ready.argv },
+			],
+		]);
+		expect(called("openOverlay")).toEqual([]);
+	});
+
+	test("the bottom of the screen goes to the engine, read again for the recheck", async () => {
+		const bottom = Array.from({ length: 12 }, (_, i) => `l${i + 1}`);
+		const crowded = [...Array(20).fill("older"), "", ...bottom, ""].join("\n");
+		state.screens = [crowded, crowded];
+		state.engine = plan({ mode: "plan" });
+		await start();
+		const engines = called("exec");
+		expect(engines.length).toBe(2); // the plan, then the plan again for the mode on screen now
+		expect(engines[0].some((a) => a === `--screen=${bottom.join("\n")}`)).toBe(
+			true,
+		);
+		expect(reads("read").length).toBe(2);
+		expect(called("run").length).toBe(1);
+	});
+
+	test("a mode that changed on screen while planning is not forked", async () => {
+		state.screens = ["Grok · plan", "Grok"];
+		state.engines = [plan({ mode: "plan" }), plan({ mode: "agent" })];
+		await start();
+		expect(called("run")).toEqual([]);
+		expect(called("openOverlay").length).toBe(1);
+	});
+
+	test("a mode that can no longer be read on screen starts nothing", async () => {
+		state.engines = [
+			plan({ mode: "auto" }),
+			{ status: "refused", reason: "mode cannot be read from its screen" },
+		];
+		await start();
+		expect(called("run")).toEqual([]);
+		expect(
+			(called("openOverlay")[0][1] as { props: { reason: string } }).props
+				.reason,
+		).toBe("mode cannot be read from its screen");
+	});
+
+	test("an Antigravity plan needing a copy is checked for its mode before anything is copied", async () => {
+		const ready = plan({ mode: "auto" });
+		state.engines = [
+			plan({ status: "commit_required", argv: [], mode: "auto" }),
+			plan({ status: "commit_required", argv: [], mode: "plan" }),
+			ready,
+		];
+		await start();
+		expect(called("exec").length).toBe(2); // no commit call after the mode changed
+		expect(called("run")).toEqual([]);
+	});
+
+	test("an Antigravity plan whose mode still holds is copied and started", async () => {
+		const ready = plan({ mode: "auto" });
+		state.engines = [
+			plan({ status: "commit_required", argv: [], mode: "auto" }),
+			plan({ status: "commit_required", argv: [], mode: "auto" }),
+			ready,
+		];
+		await start();
+		const engines = called("exec");
+		expect(engines.length).toBe(3);
+		expect(engines[2].slice(3)).toContain("--commit");
+		expect(called("run")).toEqual([
+			[
+				"run",
+				"pane.split",
+				{ pane: "p1", direction: "right", argv: ready.argv },
+			],
+		]);
+	});
+
+	test("a pane with no mode on screen needs no second plan", async () => {
+		await start();
+		expect(called("exec").length).toBe(1);
+	});
+
+	test("nothing is copied when the source changed after the plan", async () => {
+		state.engines = [plan({ status: "commit_required", argv: [] })];
+		state.terminals = [terminal(), terminal("working")];
+		await start();
+		expect(called("exec").length).toBe(1);
+		expect(called("run")).toEqual([]);
+		expect(called("openOverlay").length).toBe(1);
+	});
+
+	test("a refused copy opens the reason and starts nothing", async () => {
+		state.engines = [
+			plan({ status: "commit_required", argv: [] }),
+			{ status: "refused", reason: "The chat could not be copied" },
+		];
+		await start();
+		expect(called("run")).toEqual([]);
+		expect(
+			(called("openOverlay")[0][1] as { props: { reason: string } }).props
+				.reason,
+		).toBe("The chat could not be copied");
+	});
+
+	test("a plan without a command never reaches the pane split", async () => {
+		state.engine = plan({ status: "commit_required", argv: [] });
+		state.engines = [state.engine, state.engine];
+		await start();
+		expect(called("run")).toEqual([]);
+		expect(called("openOverlay").length).toBe(1);
+	});
+
+	test("a Codex picker plan is still a command to run", async () => {
+		state.engine = plan({ status: "awaiting_selection" });
+		await start();
+		expect(called("run").length).toBe(1);
+	});
+
 	test("engine-path overrides the default script location", async () => {
 		state.enginePathFile = "/checkout/scripts/herdr_app_fork.py\n";
 		await start();
@@ -165,7 +354,7 @@ describe("panel-fork mod", () => {
 		state.engine = { status: "refused", reason: "The source must be idle" };
 		await start();
 		expect(called("run")).toEqual([]);
-		expect(called("hc").length).toBe(1);
+		expect(reads("get").length).toBe(1);
 		expect(called("openOverlay")).toEqual([
 			[
 				"openOverlay",

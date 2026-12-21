@@ -31,18 +31,22 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from typing import Any, Callable, Mapping, Sequence
 import uuid
 
 from agent_contracts import AGENTS, OMITTED_VALUE_FLAGS, UNAVAILABLE, VALUE_FLAGS, ContractError, fork_launch
 from harness_identity import ForegroundNotReady, entrypoint_argv, select_process
+from herdr_app_base import (LSOF, Refused, canonical_uuid, lsof_executable, lsof_paths, parse_start, process_start_utc,
+                            require_directory)
+import herdr_app_harnesses as others
+from native_sessions import NativeSessionError
 
 ROOT = Path(__file__).resolve().parents[1]
-APP_AGENTS = ("claude", "codex")
-# What the app reports in `status.app`. It is only a hint; the foreground argv decides.
-REPORTED_AGENT = {"claude-code": "claude", "claude": "claude", "codex": "codex"}
+APP_AGENTS = ("claude", "codex", *others.HARNESSES)
+# What the app reports in `status.app`. It is only a hint; the foreground process decides.
+REPORTED_AGENT = {"claude-code": "claude", "claude": "claude", "codex": "codex", "grok": "grok", "antigravity": "agy"}
 IDLE_STATES = ("idle", "done")
-LSOF = "/usr/sbin/lsof"
 UUID_RE = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 LOCK_RE = re.compile(rf"^(?P<home>/.+)/thread-writer-locks/(?P<id>{UUID_RE})\.lock$")
 ROLLOUT_RE = re.compile(
@@ -50,13 +54,9 @@ ROLLOUT_RE = re.compile(
 HEADER_LIMIT = 1 << 20
 
 
-class Refused(Exception):
-    """The fork cannot be planned safely. The message is shown to the person."""
-
-
 @dataclass(frozen=True)
 class Plan:
-    status: str  # ready | awaiting_selection | refused
+    status: str  # ready | awaiting_selection | commit_required | refused
     agent: str | None = None
     argv: list[str] = field(default_factory=list)
     command: list[str] = field(default_factory=list)
@@ -66,6 +66,7 @@ class Plan:
     child_session_id: str | None = None
     source: dict[str, Any] = field(default_factory=dict)
     note: str = ""
+    mode: str | None = None  # what the plan read from the screen: Grok's and Antigravity's mode, or Cursor's `idle`
 
 
 def refused(reason: str, **extra: Any) -> Plan:
@@ -75,16 +76,6 @@ def refused(reason: str, **extra: Any) -> Plan:
 def launch_in(cwd: str, command: Sequence[str]) -> list[str]:
     """`pane.split` has no folder argument, so start the command from the source folder."""
     return ["/bin/sh", "-c", 'cd "$0" && exec "$@"', cwd, *command]
-
-
-def canonical_uuid(value: Any) -> str:
-    try:
-        parsed = uuid.UUID(value)
-    except (ValueError, AttributeError, TypeError):
-        raise Refused("The harness reported a session ID that is not a UUID") from None
-    if str(parsed) != str(value).lower():
-        raise Refused("The harness reported a noncanonical session ID")
-    return str(parsed)
 
 
 def source_summary(address: str, process: Mapping[str, Any], state: Any) -> dict[str, Any]:
@@ -110,36 +101,42 @@ def read_snapshot(raw: Any) -> tuple[str, dict[str, Any], dict[str, Any], Any]:
     return address, raw, process, status
 
 
-def identify(process: Mapping[str, Any], status: Mapping[str, Any]) -> str:
+def identify(process: Mapping[str, Any], status: Mapping[str, Any],
+             executable_of: Callable[[int], str] = lsof_executable) -> str:
     hint = REPORTED_AGENT.get(status.get("app")) if isinstance(status.get("app"), str) else None
+    if others.may_be_harness(process):
+        # The names Grok, Cursor Agent and Antigravity answer to overlap (`cursor-agent` can be a link to Grok's binary), so the
+        # program the kernel started decides, not argv and not the name `hc` reports.
+        found = others.program_product(process, executable_of)
+        if found is None:
+            raise Refused("The pane's program could not be verified as Grok, Cursor Agent or Antigravity, so it was not forked. "
+                          "Nothing was started")
+        if hint is not None and hint != found:
+            raise Refused("The pane's reported agent does not match the program it runs. Nothing was started")
+        return found
     try:
         product, _ = select_process([process], hint)
     except ForegroundNotReady:
-        raise Refused("The focused pane is not running Claude Code or Codex") from None
+        raise Refused("The focused pane is not running Claude Code, Codex, Grok, Cursor Agent or Antigravity") from None
     except ContractError:
         raise Refused("The focused pane's foreground process could not be identified as exactly one agent") from None
     return product
 
 
 def require_supported(product: str) -> None:
+    if product in APP_AGENTS:
+        return
     if product in UNAVAILABLE:
         raise Refused(f"Automatic {AGENTS[product]} fork unavailable: {UNAVAILABLE[product]}. Source was not resumed or changed")
-    if product not in APP_AGENTS:
-        raise Refused(
-            f"{AGENTS.get(product, product)} cannot be forked from the Herdr app: its fork needs a trusted session ID "
-            "that only the Herdr TUI integration or the plugin's owner bridge reports. Nothing was started")
+    raise Refused(
+        f"{AGENTS.get(product, product)} cannot be forked from the Herdr app: its fork needs a trusted session ID "
+        "that only the Herdr TUI integration or the plugin's owner bridge reports. Nothing was started")
 
 
 def require_idle(state: Any) -> None:
     if state not in IDLE_STATES:
         shown = state if isinstance(state, str) else "not reported"
         raise Refused(f"The source must be idle or done before forking (state: {shown}). No input was sent")
-
-
-def require_directory(path: Any, what: str) -> str:
-    if not isinstance(path, str) or not Path(path).is_absolute() or not Path(path).is_dir():
-        raise Refused(f"{what} is unavailable")
-    return path
 
 
 # --- Permission options (app only) -----------------------------------------
@@ -385,23 +382,6 @@ def claude_project_dir(cwd: str) -> str:
     return re.sub(r"[^A-Za-z0-9]", "-", cwd)
 
 
-def process_start_utc(pid: int) -> str:
-    """The process start time as Claude records it: `ps` lstart in the C locale and UTC."""
-    result = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "lstart="], capture_output=True, text=True,
-                            timeout=5, env={"LC_ALL": "C", "TZ": "UTC", "PATH": "/bin:/usr/bin"})
-    return " ".join(result.stdout.split())
-
-
-def parse_start(text: Any) -> datetime | None:
-    """Parse `ps` lstart text such as `Sun Dec 20 16:59:54 2026`; day padding does not matter."""
-    if not isinstance(text, str):
-        return None
-    try:
-        return datetime.strptime(" ".join(text.split()), "%a %b %d %H:%M:%S %Y")
-    except ValueError:
-        return None
-
-
 def read_claude_session(config: Path, pid: int, start_time: Callable[[int], str]) -> dict[str, Any]:
     path = config / "sessions" / f"{pid}.json"
     try:
@@ -451,18 +431,6 @@ def plan_claude(process: Mapping[str, Any], env: Mapping[str, str], start_time: 
 
 
 # --- Codex -----------------------------------------------------------------
-
-def lsof_paths(pid: int) -> list[str]:
-    """Absolute paths of the files a process holds open, from lsof's field output."""
-    try:
-        result = subprocess.run([LSOF, "-p", str(pid), "-Fn", "-a", "-d", "0-9999"],
-                                capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.SubprocessError):
-        raise Refused("Cannot list the files held by the Codex process (lsof failed)") from None
-    if result.returncode not in (0, 1):
-        raise Refused("Cannot list the files held by the Codex process (lsof failed)")
-    return [line[1:] for line in result.stdout.splitlines() if line.startswith("n/")]
-
 
 def rollout_header(path: str) -> dict[str, Any]:
     try:
@@ -558,23 +526,45 @@ def plan_codex(process: Mapping[str, Any], env: Mapping[str, str], list_paths: C
 
 def plan_fork(raw: Any, env: Mapping[str, str] | None = None, *,
               start_time: Callable[[int], str] = process_start_utc,
-              list_paths: Callable[[int], list[str]] = lsof_paths) -> Plan:
+              list_paths: Callable[[int], list[str]] = lsof_paths,
+              executable_of: Callable[[int], str] = lsof_executable,
+              commit: bool = False,
+              now: Callable[[], float] = time.time,
+              cursor_copy: Callable[..., str] = others.cursor_fork,
+              agy_branch: Callable[..., str] = others.agy_fork,
+              screen: str | None = None) -> Plan:
+    """Plan the fork of one terminal. Cursor and Antigravity forks need a copy made first: without `commit` that copy is
+    not made and the plan is `commit_required`; with it the copy exists and the plan is `ready`."""
     environment = os.environ if env is None else env
     source: dict[str, Any] = {}
     agent: str | None = None
     try:
         address, terminal, process, status = read_snapshot(raw)
         source = source_summary(address, process, status.get("state"))
-        agent = identify(process, status)
+        agent = identify(process, status, executable_of)
         require_supported(agent)
-        require_idle(status.get("state"))
+        state = status.get("state")
+        if not (agent == "cursor" and state is None):  # Cursor reports nothing; its planner checks the chat's files
+            require_idle(state)
         if agent == "claude":
             source_id, child_id, cwd, command, note = plan_claude(process, environment, start_time)
             return Plan("ready", agent, launch_in(cwd, command), command, cwd, None, source_id, child_id, source, note)
-        source_id, cwd, command, picker, note = plan_codex(process, environment, list_paths)
-        return Plan("awaiting_selection" if picker else "ready", agent, launch_in(cwd, command), command, cwd, None,
-                    source_id, None, source, note)
-    except (Refused, ContractError) as exc:
+        if agent == "codex":
+            source_id, cwd, command, picker, note = plan_codex(process, environment, list_paths)
+            return Plan("awaiting_selection" if picker else "ready", agent, launch_in(cwd, command), command, cwd, None,
+                        source_id, None, source, note)
+        if agent == "grok":
+            planned = others.plan_grok(process, list_paths, start_time, executable_of(process["pid"]), environment, screen)
+        elif agent == "cursor":
+            planned = others.plan_cursor(process, state, list_paths, commit, now, cursor_copy, screen)
+        else:
+            planned = others.plan_agy(process, list_paths, commit, environment, executable_of(process["pid"]), screen, agy_branch)
+        if planned.commit_required:
+            return Plan("commit_required", agent, [], [], planned.cwd, None, planned.source_id, None, source, planned.note,
+                        planned.mode)
+        return Plan("ready", agent, launch_in(planned.cwd, planned.command), planned.command, planned.cwd, None,
+                    planned.source_id, planned.child_id, source, planned.note, planned.mode)
+    except (Refused, ContractError, NativeSessionError) as exc:
         return refused(str(exc), agent=agent, source=source)
 
 
@@ -594,9 +584,21 @@ def fetch_snapshot(address: str, env: Mapping[str, str]) -> Any:
         raise Refused(f"Cannot read terminal {address} from herdr-core") from None
 
 
+def fetch_screen(address: str, env: Mapping[str, str]) -> str | None:
+    try:
+        return subprocess.run([hc_executable(env), "read", address], capture_output=True, text=True, check=True,
+                              timeout=15).stdout
+    except (OSError, ValueError, subprocess.SubprocessError, Refused):
+        return None
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Plan a native Panel Fork for a Herdr desktop-app terminal")
     parser.add_argument("command", choices=("plan",))
+    parser.add_argument("--screen", default=None,
+                        help="the text of the source terminal's screen (`hc read`); Grok and Antigravity modes are read from it")
+    parser.add_argument("--commit", action="store_true",
+                        help="make the copy a Cursor or Antigravity fork needs (without it nothing is written)")
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--snapshot-json", help="the source terminal as printed by `hc get <terminal> --json`")
     group.add_argument("--terminal", help="read the terminal with hc (uses this process's HC_SESSION)")
@@ -606,7 +608,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         try:
             raw = json.loads(args.snapshot_json) if args.snapshot_json else fetch_snapshot(args.terminal, os.environ)
-            plan = plan_fork(raw)
+            screen = args.screen
+            if screen is None and args.terminal:
+                screen = fetch_screen(args.terminal, os.environ)
+            plan = plan_fork(raw, commit=args.commit, screen=screen)
         except Refused as exc:
             plan = refused(str(exc))
         except ValueError:
