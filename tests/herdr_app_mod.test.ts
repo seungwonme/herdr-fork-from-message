@@ -16,6 +16,7 @@ const state = {
 	focusedAfter: null as { pane: string | null } | null,
 	terminals: [] as Terminal[],
 	engine: {} as Record<string, unknown>,
+	engines: [] as Record<string, unknown>[],
 	failStart: new Set<string>(),
 	enginePathFile: null as string | null,
 	checking: false,
@@ -58,7 +59,8 @@ mock.module("herdr", () => ({
 	exec: async (command: string, args: string[]) => {
 		state.calls.push(["exec", command, ...args]);
 		if (state.failStart.has(command)) throw new Error("cannot start");
-		return { code: 0, stdout: JSON.stringify(state.engine), stderr: "" };
+		const answer = state.engines.shift() ?? state.engine;
+		return { code: 0, stdout: JSON.stringify(answer), stderr: "" };
 	},
 	run: (name: string, args: unknown) => state.calls.push(["run", name, args]),
 	openOverlay: (spec: unknown) => state.calls.push(["openOverlay", spec]),
@@ -122,6 +124,7 @@ beforeEach(() => {
 		focusedAfter: null,
 		terminals: [terminal(), terminal()],
 		engine: plan(),
+		engines: [],
 		failStart: new Set<string>(),
 		enginePathFile: null,
 		checking: false,
@@ -153,6 +156,73 @@ describe("panel-fork mod", () => {
 			"--snapshot-json",
 		]);
 		expect(JSON.parse(engine[5] as string).address).toBe("t9");
+	});
+
+	test("a plan that needs a copy is confirmed first, then committed from the same snapshot", async () => {
+		const ready = plan({
+			argv: [
+				"/bin/sh",
+				"-c",
+				'cd "$0" && exec "$@"',
+				"/work",
+				"agent",
+				"--resume",
+				"NEW",
+			],
+		});
+		state.engine = plan({ status: "commit_required", argv: [] });
+		state.engines = [state.engine, ready];
+		await start();
+		const engines = called("exec");
+		expect(engines.length).toBe(2);
+		expect(engines[0].slice(3)).not.toContain("--commit");
+		expect(engines[1].slice(3)).toContain("--commit");
+		expect(engines[1][5]).toBe(engines[0][5]); // the snapshot the plan was made for
+		// The pane was read again between the plan and the copy.
+		expect(called("hc").length).toBe(2);
+		expect(called("run")).toEqual([
+			[
+				"run",
+				"pane.split",
+				{ pane: "p1", direction: "right", argv: ready.argv },
+			],
+		]);
+	});
+
+	test("nothing is copied when the source changed after the plan", async () => {
+		state.engines = [plan({ status: "commit_required", argv: [] })];
+		state.terminals = [terminal(), terminal("working")];
+		await start();
+		expect(called("exec").length).toBe(1);
+		expect(called("run")).toEqual([]);
+		expect(called("openOverlay").length).toBe(1);
+	});
+
+	test("a refused copy opens the reason and starts nothing", async () => {
+		state.engines = [
+			plan({ status: "commit_required", argv: [] }),
+			{ status: "refused", reason: "The chat could not be copied" },
+		];
+		await start();
+		expect(called("run")).toEqual([]);
+		expect(
+			(called("openOverlay")[0][1] as { props: { reason: string } }).props
+				.reason,
+		).toBe("The chat could not be copied");
+	});
+
+	test("a plan without a command never reaches the pane split", async () => {
+		state.engine = plan({ status: "commit_required", argv: [] });
+		state.engines = [state.engine, state.engine];
+		await start();
+		expect(called("run")).toEqual([]);
+		expect(called("openOverlay").length).toBe(1);
+	});
+
+	test("a Codex picker plan is still a command to run", async () => {
+		state.engine = plan({ status: "awaiting_selection" });
+		await start();
+		expect(called("run").length).toBe(1);
 	});
 
 	test("engine-path overrides the default script location", async () => {

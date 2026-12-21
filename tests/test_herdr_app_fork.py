@@ -684,16 +684,16 @@ class RefusalTests(unittest.TestCase):
     def test_a_plain_shell_is_not_an_agent(self):
         plan = self.plan(terminal(["/bin/zsh", "-l"], app=None))
         self.assertEqual(plan.status, "refused")
-        self.assertIn("not running Claude Code or Codex", plan.reason)
+        self.assertIn("not running Claude Code, Codex, Grok, Cursor Agent or Antigravity", plan.reason)
 
     def test_other_harnesses_are_refused_before_any_pane(self):
-        for argv in (["cursor-agent"], ["grok"], ["omp"], ["pi"], ["opencode"], ["copilot"]):
+        for argv in (["omp"], ["pi"], ["opencode"], ["copilot"]):
             with self.subTest(argv=argv):
                 plan = self.plan(terminal(argv, app=None))
                 self.assertEqual(plan.status, "refused")
                 self.assertEqual(plan.argv, [])
                 self.assertIn("cannot be forked from the Herdr app", plan.reason)
-        for argv in (["agy"], ["hermes"]):
+        for argv in (["hermes"],):
             with self.subTest(argv=argv):
                 self.assertIn("unavailable", self.plan(terminal(argv, app=None)).reason)
 
