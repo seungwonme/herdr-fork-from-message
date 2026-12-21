@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -235,45 +235,86 @@ class BackwardLines:
             raise Refused("The source conversation's recorded permissions cannot be read") from None
 
 
-def claude_recorded_mode(transcript: Path | str) -> str | None:
-    """The permission mode on the newest `permissionMode` entry of the transcript, or None.
+def parse_timestamp(value: Any) -> datetime | None:
+    """A transcript timestamp such as `2026-12-20T18:03:43.159Z` as naive UTC, or None.
 
-    The file is append-only, so the entry nearest the end, in file order, is the newest. Two entry
-    types carry the field: `user` (each message) and `permission-mode` (written between them)."""
+    A value without a UTC offset is not trusted: guessing its zone could put an old entry after the start."""
+    if not isinstance(value, str):
+        return None
+    try:
+        stamp = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
+    except ValueError:
+        return None
+    if stamp.tzinfo is None:
+        return None
+    return stamp.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def claude_recorded_mode(transcript: Path | str, started: datetime) -> tuple[str | None, bool | None]:
+    """(mode, written since the process start) for the newest `permissionMode` entry of the transcript.
+
+    The file is append-only, so the entry nearest the end, in file order, is the newest. Two entry types
+    carry the field: `user` (each message, with a timestamp) and `permission-mode` (written in a block
+    around each turn, with no timestamp). The mode is None when no entry carries one.
+
+    The second value says whether this process wrote that entry, because a process that was resumed
+    (`claude --resume`) has written nothing until its first message and the entry is an earlier process's,
+    possibly in a wider mode than the one it was resumed with. Slash commands do write timestamped entries
+    without a mode entry, so "something was written since the start" is not enough. The entry's own timestamp
+    decides; without one, the nearest timestamped entry before it is a lower bound of its write time. It is
+    None when that cannot be told: the timestamp is missing or unreadable, or the scan ended first.
+    `started` has the one-second resolution of `ps`."""
     lines = BackwardLines(transcript)
+    mode: str | None = None
     for line in lines:
-        if b'"permissionMode"' not in line:
+        wants_mode = mode is None and b'"permissionMode"' in line
+        if not wants_mode and (mode is None or b'"timestamp"' not in line):
             continue
         try:
             record = json.loads(line)
         except ValueError:
             continue
-        if (isinstance(record, dict) and record.get("type") in ("user", "permission-mode")
-                and isinstance(record.get("permissionMode"), str)):
+        if not isinstance(record, dict):
+            continue
+        if wants_mode:
+            if record.get("type") not in ("user", "permission-mode") or not isinstance(record.get("permissionMode"), str):
+                continue
             mode = record["permissionMode"]
-            if mode not in CLAUDE_MODES:
-                raise Refused(f"The source's recorded permission mode ({mode[:40]}) is not one this fork knows. Nothing was started")
-            return mode
-    if not lines.complete:
+        if "timestamp" in record:  # the mode entry's own, else the nearest one before it
+            stamp = parse_timestamp(record["timestamp"])
+            return mode, None if stamp is None else stamp >= started
+    if mode is None and not lines.complete:
         raise Refused("The source's permission mode was not found in the last part of its transcript. Nothing was started")
-    return None
+    return mode, None
 
 
-def claude_permission_flags(argv: Sequence[str], recorded: str | None, *, read_only: bool = False) -> tuple[list[str], str]:
-    """Flags and a note. The mode is the recorded one; the bypass switch only if the source had it."""
+def claude_permission_flags(argv: Sequence[str], recorded: str | None, *, read_only: bool = False,
+                            origin: str = "recorded") -> tuple[list[str], str]:
+    """Flags and a note. The mode is the recorded one; the bypass switch only if the source had it.
+
+    `origin` says how far the transcript can be trusted: "recorded" (this process wrote it), "restarted"
+    (nothing written since this process started, so the transcript's mode belongs to an earlier process) or
+    "unknown" (timestamps missing or unreadable). Without a trustworthy record the launch `--permission-mode`
+    is the only statement of the mode, and dropping it would start the fork at the configured default,
+    which can be wider."""
     if read_only:
         return [], "read-only forks do not inherit permission options"
     declared, switches = declared_permission_options("claude", argv)
-    if recorded is None:
-        # Nothing recorded yet (no message sent): the launch option is the only statement of the mode, and
-        # dropping it would start the fork at the configured default, which can be wider.
+    if origin != "recorded" or recorded is None:
         launched = declared.get("--permission-mode")
+        because = {"recorded": "its transcript records none yet",
+                   "restarted": "this Claude process has not written to the transcript since it started, so the recorded mode is an earlier process's",
+                   "unknown": "the transcript's timestamps could not be compared with the process start"}[origin]
         if launched is None:
-            return switches, "no permission mode is recorded in the source's transcript, so the fork uses your configured default"
+            if origin == "unknown":
+                raise Refused("Cannot tell whether the transcript's permission mode is from this Claude process, and no launch "
+                              "permission mode was declared. Nothing was started")
+            return switches, f"no permission mode to copy ({because}), so the fork uses your configured default"
         if launched not in CLAUDE_MODES:
             raise Refused(f"The source's launch permission mode ({launched[:40]}) is not one this fork knows. Nothing was started")
-        return ["--permission-mode", launched, *switches], (
-            f"permission mode {launched} from the source's launch options, because its transcript records none yet")
+        return ["--permission-mode", launched, *switches], f"permission mode {launched} from the source's launch options, because {because}"
+    if recorded not in CLAUDE_MODES:
+        raise Refused(f"The source's recorded permission mode ({recorded[:40]}) is not one this fork knows. Nothing was started")
     if recorded == "bypassPermissions" and not (switches or declared.get("--permission-mode") == "bypassPermissions"):
         raise Refused("The source's transcript records bypassPermissions, but it was not launched with a bypass option, "
                       "so that mode cannot be verified. Nothing was started")
@@ -394,7 +435,11 @@ def plan_claude(process: Mapping[str, Any], env: Mapping[str, str], start_time: 
     launch = fork_launch("claude", session_id, entrypoint_argv(dict(process)), {}, read_only=False,
                          bridge=ROOT / "scripts/runtime_bridge.ts", omp_overlay=ROOT / "scripts/read-only-omp.yml")
     child_id = str(uuid.uuid4())
-    flags, note = claude_permission_flags(entrypoint_argv(dict(process)), claude_recorded_mode(transcript))
+    argv = entrypoint_argv(dict(process))
+    # read_claude_session verified procStart against ps, so it parses.
+    recorded, written = claude_recorded_mode(transcript, parse_start(session["procStart"]))
+    origin = "recorded" if written or recorded is None else "unknown" if written is None else "restarted"
+    flags, note = claude_permission_flags(argv, recorded if origin == "recorded" else None, origin=origin)
     command = [*launch.argv, *flags, "--session-id", child_id]
     # The session file is the only identity source: confirm it did not change while planning.
     again = read_claude_session(config, process["pid"], start_time)

@@ -21,7 +21,9 @@ SUBAGENT = "01a00000-0000-7000-8000-000000000001"
 THREAD = "01a00000-0000-7000-8000-00000000a001"
 THREAD_2 = "01a00000-0000-7000-8000-00000000a002"
 SEGMENT = "01a00000-0000-7000-8000-00000000b001"
-STARTED = "Sun Dec 20 16:59:54 2026"
+STARTED = "Sun Dec 20 16:59:54 2026"  # the process start, as `ps` prints it (UTC)
+BEFORE = "2026-12-20T16:59:20.000Z"  # written by an earlier process
+AFTER = "2026-12-20T17:00:30.250Z"  # written by this process
 PID = 4242
 
 
@@ -31,8 +33,12 @@ def terminal(argv, *, address="t9", state="idle", app="claude-code", cwd="/", pi
             "status": {"app": app, "state": state}, **extra}
 
 
-def user_entry(mode):
-    return {"type": "user", "permissionMode": mode, "message": {"content": "hi"}}
+def user_entry(mode, at=AFTER):
+    return {"type": "user", "permissionMode": mode, "timestamp": at, "message": {"content": "hi"}}
+
+
+def stamped(at=AFTER, **fields):
+    return {"type": "assistant", "timestamp": at, **fields}
 
 
 def mode_entry(mode):
@@ -53,7 +59,7 @@ class ClaudeFixture:
         self.write()
         self.transcript = self.config / "projects" / module.claude_project_dir(str(self.cwd)) / f"{SOURCE}.jsonl"
         self.transcript.parent.mkdir(parents=True)
-        self.write_transcript([mode_entry(modes[0]) if modes else {"type": "summary"}, *[user_entry(mode) for mode in modes]])
+        self.write_transcript([mode_entry(modes[0]) if modes else stamped(), *[user_entry(mode) for mode in modes]])
         self.env = {"CLAUDE_CONFIG_DIR": str(self.config)}
 
     def write(self):
@@ -129,7 +135,7 @@ class ClaudePlanTests(unittest.TestCase):
 
     def test_only_a_permission_mode_entry_is_enough(self):
         fixture = ClaudeFixture(self, modes=())
-        fixture.write_transcript([mode_entry("auto")])
+        fixture.write_transcript([stamped(), mode_entry("auto")])
         plan = fixture.plan()
         self.assertEqual(plan.command[plan.command.index("--permission-mode") + 1], "auto")
 
@@ -146,7 +152,7 @@ class ClaudePlanTests(unittest.TestCase):
         switch_only = fixture.plan(argv=["claude", "--allow-dangerously-skip-permissions"])
         self.assertNotIn("--permission-mode", switch_only.command)
         self.assertIn("--allow-dangerously-skip-permissions", switch_only.command)  # it was on the source argv
-        fixture.write_transcript([{"type": "user", "message": {}}, {"type": "user", "permissionMode": None}])
+        fixture.write_transcript([{"type": "user", "message": {}, "timestamp": AFTER}, {"type": "user", "permissionMode": None, "timestamp": AFTER}])
         self.assertNotIn("--permission-mode", fixture.plan(argv=["claude"]).command)
 
     def test_no_recorded_mode_falls_back_to_the_launch_mode_not_the_configured_default(self):
@@ -200,11 +206,115 @@ class ClaudePlanTests(unittest.TestCase):
         narrower = fixture.plan(argv=["claude", "--permission-mode", "plan"])
         self.assertEqual(narrower.status, "refused")
 
-    def test_a_resumed_conversation_that_has_not_spoken_is_not_widened_to_its_old_bypass(self):
-        # Resumed with a narrower mode and nothing sent yet: the transcript still says bypass.
-        plan = ClaudeFixture(self, modes=("bypassPermissions",)).plan(argv=["claude", "--resume", SOURCE, "--permission-mode", "auto"])
-        self.assertEqual(plan.status, "refused")
-        self.assertEqual(plan.argv, [])
+    def test_a_resumed_conversation_that_has_not_spoken_uses_the_launch_mode_not_its_old_bypass(self):
+        # The user's resume command: allow switch, a narrower mode, nothing sent yet. The transcript still
+        # says bypass, but it was written before this process started.
+        fixture = ClaudeFixture(self, modes=())
+        fixture.write_transcript([user_entry("bypassPermissions", BEFORE), mode_entry("bypassPermissions"), stamped(BEFORE)])
+        argv = ["claude", "--allow-dangerously-skip-permissions", "--permission-mode", "auto", "--resume", SOURCE]
+        plan = fixture.plan(argv=argv)
+        self.assertEqual(plan.status, "ready", plan.reason)
+        self.assertEqual(plan.command[4:-2], ["--permission-mode", "auto", "--allow-dangerously-skip-permissions"])
+        self.assertNotIn("bypassPermissions", plan.command)
+        self.assertIn("earlier process", plan.note)
+
+    def test_a_resumed_conversation_without_a_launch_mode_forks_in_the_default_not_the_old_mode(self):
+        fixture = ClaudeFixture(self, modes=())
+        fixture.write_transcript([user_entry("bypassPermissions", BEFORE), mode_entry("bypassPermissions"), stamped(BEFORE)])
+        for argv in (["claude", "--resume", SOURCE], ["claude", "--allow-dangerously-skip-permissions", "--resume", SOURCE]):
+            with self.subTest(argv=argv):
+                plan = fixture.plan(argv=argv)
+                self.assertEqual(plan.status, "ready", plan.reason)
+                self.assertNotIn("--permission-mode", plan.command)
+                self.assertIn("configured default", plan.note)
+        self.assertIn("--allow-dangerously-skip-permissions", plan.command)
+
+    def test_once_this_process_has_written_the_recorded_mode_is_used_again(self):
+        # Resumed in auto, then the person switched to plan and sent a message: that entry is newer than the start.
+        fixture = ClaudeFixture(self, modes=())
+        fixture.write_transcript([user_entry("bypassPermissions", BEFORE), mode_entry("plan"), user_entry("plan", AFTER)])
+        plan = fixture.plan(argv=["claude", "--allow-dangerously-skip-permissions", "--permission-mode", "auto", "--resume", SOURCE])
+        self.assertEqual(plan.command[4:-2], ["--permission-mode", "plan", "--allow-dangerously-skip-permissions"])
+
+    def test_a_slash_command_after_resume_does_not_bring_back_the_old_mode(self):
+        # Observed with Claude 2.1.353: `/context` writes timestamped `system` and `user` entries and no
+        # mode entry, so "something was written since the start" must not mean "the mode is current".
+        fixture = ClaudeFixture(self, modes=())
+        fixture.write_transcript([user_entry("bypassPermissions", BEFORE), stamped(BEFORE), mode_entry("bypassPermissions"),
+                                  {"type": "system", "subtype": "local_command", "timestamp": AFTER},
+                                  {"type": "user", "timestamp": AFTER, "message": {"content": "<command-name>/context"}}])
+        plan = fixture.plan(argv=["claude", "--allow-dangerously-skip-permissions", "--permission-mode", "auto", "--resume", SOURCE])
+        self.assertEqual(plan.command[4:-2], ["--permission-mode", "auto", "--allow-dangerously-skip-permissions"])
+        self.assertIn("earlier process", plan.note)
+
+    def test_a_mode_entry_after_this_process_wrote_is_this_processs(self):
+        # The `permission-mode` block written around a turn has no timestamp; the entries before it date it.
+        fixture = ClaudeFixture(self, modes=())
+        fixture.write_transcript([user_entry("bypassPermissions", BEFORE), mode_entry("bypassPermissions"), stamped(BEFORE),
+                                  user_entry("plan", AFTER), stamped(AFTER), mode_entry("plan")])
+        plan = fixture.plan(argv=["claude", "--allow-dangerously-skip-permissions", "--permission-mode", "auto", "--resume", SOURCE])
+        self.assertEqual(plan.command[4:-2], ["--permission-mode", "plan", "--allow-dangerously-skip-permissions"])
+
+    def test_the_start_time_rule_compares_in_utc_at_the_boundary(self):
+        fixture = ClaudeFixture(self, modes=())
+        argv = ["claude", "--permission-mode", "auto"]
+        cases = (("2026-12-20T16:59:53.999Z", "auto"), ("2026-12-20T16:59:54.000Z", "plan"),
+                 ("2026-12-20T17:00:30+00:00", "plan"), ("2026-12-21T01:59:53+09:00", "auto"),
+                 ("2026-12-21T01:59:54+09:00", "plan"))
+        for stamp, expected in cases:
+            with self.subTest(stamp=stamp, entry="user"):
+                fixture.write_transcript([user_entry("plan", stamp)])
+                plan = fixture.plan(argv=argv)
+                self.assertEqual(plan.command[plan.command.index("--permission-mode") + 1], expected)
+            with self.subTest(stamp=stamp, entry="permission-mode"):
+                fixture.write_transcript([stamped(stamp), mode_entry("plan")])
+                plan = fixture.plan(argv=argv)
+                self.assertEqual(plan.command[plan.command.index("--permission-mode") + 1], expected)
+
+    def test_entries_without_a_top_level_timestamp_do_not_date_a_mode_entry(self):
+        fixture = ClaudeFixture(self, modes=())
+        argv = ["claude", "--permission-mode", "auto"]
+        fixture.write_transcript([stamped(BEFORE), {"type": "file-history-snapshot", "snapshot": {"timestamp": AFTER}},
+                                  {"type": "attachment", "message": {"timestamp": AFTER}}, mode_entry("plan")])
+        self.assertEqual(fixture.plan(argv=argv).command[4:-2], ["--permission-mode", "auto"])
+
+    def test_missing_or_unreadable_timestamps_use_the_launch_mode_or_refuse(self):
+        fixture = ClaudeFixture(self, modes=())
+        for name, entries in (("none", [{"type": "user", "permissionMode": "plan"}, mode_entry("plan")]),
+                              ("not a string", [user_entry("plan", 1797789812325)]),
+                              ("garbage", [user_entry("plan", "yesterday")]),
+                              ("no zone", [user_entry("plan", "2026-12-20T17:00:30.250")]),
+                              ("mode entry at the top", [mode_entry("plan"), {"type": "system"}]),
+                              ("garbage before a mode entry", [user_entry("plan", AFTER), {"type": "system", "timestamp": "later"},
+                                                               mode_entry("plan")])):
+            with self.subTest(name):
+                fixture.write_transcript(entries)
+                declared = fixture.plan(argv=["claude", "--permission-mode", "acceptEdits"])
+                self.assertEqual(declared.status, "ready", declared.reason)
+                self.assertEqual(declared.command[4:-2], ["--permission-mode", "acceptEdits"])
+                self.assertIn("timestamps", declared.note)
+                for argv in (["claude"], ["claude", "--allow-dangerously-skip-permissions"]):
+                    refused = fixture.plan(argv=argv)
+                    self.assertEqual(refused.status, "refused")
+                    self.assertEqual(refused.argv, [])
+                    self.assertIn("Cannot tell", refused.reason)
+
+    def test_a_garbage_timestamp_on_an_entry_that_is_not_the_mode_does_not_matter(self):
+        fixture = ClaudeFixture(self, modes=())
+        fixture.write_transcript([user_entry("plan", AFTER), {"type": "system", "timestamp": "later"}])
+        self.assertEqual(fixture.plan(argv=["claude"]).command[4:-2], ["--permission-mode", "plan"])
+
+    def test_an_unknown_launch_mode_is_refused_when_the_recorded_mode_is_not_trusted(self):
+        fixture = ClaudeFixture(self, modes=())
+        for entries in ([user_entry("plan", BEFORE)], [{"type": "user", "permissionMode": "plan"}]):
+            fixture.write_transcript(entries)
+            self.assertEqual(fixture.plan(argv=["claude", "--permission-mode", "yolo"]).status, "refused")
+
+    def test_an_old_unknown_mode_does_not_block_a_resumed_fork_that_does_not_use_it(self):
+        fixture = ClaudeFixture(self, modes=())
+        fixture.write_transcript([user_entry("someNewMode", BEFORE)])
+        plan = fixture.plan(argv=["claude", "--permission-mode", "auto"])
+        self.assertEqual(plan.command[4:-2], ["--permission-mode", "auto"])
 
     def test_the_bypass_switch_is_copied_only_when_the_source_had_it(self):
         plan = ClaudeFixture(self, modes=("plan",)).plan(argv=["claude", "--permission-mode", "bypassPermissions"])
@@ -256,7 +366,7 @@ class ClaudePlanTests(unittest.TestCase):
 
     def test_only_a_bounded_tail_of_the_transcript_is_read(self):
         fixture = ClaudeFixture(self, modes=())
-        filler = {"type": "assistant", "message": "x" * 600}
+        filler = stamped(message="x" * 600)
         # The only recorded mode is older than the tail: it cannot be proven absent, so refuse.
         fixture.write_transcript([user_entry("plan"), *([filler] * 20)])
         with patch.object(module, "TAIL_BYTES", 4096):

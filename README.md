@@ -135,16 +135,25 @@ allowlisted launch options are copied (see "Native launches"): `--model`/`--effo
 permission flags. In the app the fork keeps the source conversation's permission mode (a design choice
 of the person using it). The mode comes from what the harness recorded at the source's **last turn**,
 not from the launch arguments: a source launched with bypass and later switched to a narrower mode
-(Shift+Tab) must not fork back into bypass. Changes made after the last message are not visible, because
-neither harness records a switch until the next turn. This includes a resume: Claude writes no entry when it
-resumes a conversation (checked), so a resumed conversation that has not sent a message since resuming shows the
-mode of its last message. If that was bypass and the resumed process was not started with a bypass option, the
-fork is refused rather than widened. The code is `claude_permission_flags` and
+(Shift+Tab) must not fork back into bypass. The one limit: a switch made after the last message is not
+visible, because neither harness records a switch until the next turn. After a resume that means a switch made
+before the first message: the fork then gets the launch mode.
+
+A recorded mode is used only if the process wrote it. A resumed Claude process
+(`claude --allow-dangerously-skip-permissions --permission-mode auto --resume ID`) writes nothing until its first
+message, so the transcript's newest mode is the earlier process's, possibly bypass. The engine compares the
+mode entry's timestamp (UTC) with the verified process start (`procStart`, checked against `ps`). A
+`permission-mode` entry has no timestamp, so the nearest timestamped entry before it dates it. A mode written
+before the process started is not used; the `--permission-mode` on the live launch arguments is, and with none
+the fork starts in your configured default, as the source did. Slash commands such as `/context` write
+timestamped entries but no mode entry, so a newer timestamp alone does not make the recorded mode current. If the
+timestamps are missing or unreadable, the launch `--permission-mode` is used, and with none the fork is refused
+rather than guessed. The code is `claude_permission_flags` and
 `codex_permission_flags` in `herdr_app_fork.py`. The file is read backward and stops at the newest match, and never more than the last 64 MiB.
 
 | Harness | Recorded value (newest wins) | Passed to the fork |
 | --- | --- | --- |
-| Claude Code | `permissionMode` of the newest `type: "user"` or `type: "permission-mode"` transcript entry, in file order. One of `default`, `acceptEdits`, `plan`, `auto`, `dontAsk`, `bypassPermissions`; anything else is refused | `--permission-mode <recorded>`, plus `--allow-dangerously-skip-permissions` only when it is on the source's launch arguments. No recorded entry (no message sent yet): the `--permission-mode` on the launch arguments, if any (an unknown value is refused); with neither, no `--permission-mode` and the fork uses your configured default |
+| Claude Code | `permissionMode` of the newest `type: "user"` or `type: "permission-mode"` transcript entry, in file order. One of `default`, `acceptEdits`, `plan`, `auto`, `dontAsk`, `bypassPermissions`; anything else is refused | `--permission-mode <recorded>`, plus `--allow-dangerously-skip-permissions` only when it is on the source's launch arguments. Entry older than the process start, no entry, or timestamps unreadable: the `--permission-mode` on the launch arguments, if any (an unknown value is refused); with none, no `--permission-mode` and the fork uses your configured default (refused when the timestamps are unreadable) |
 | Codex | `approval_policy` and `sandbox_policy.type` of the newest `turn_context` rollout entry (`on-request`/`never`, `read-only`/`workspace-write`/`danger-full-access`; anything else is refused) | `--ask-for-approval` and `--sandbox` with those values, always, even when the source was launched without permission options: it may have relied on the Codex configuration and been narrowed in the session (`/approvals`), and the fork would otherwise start at the configured, possibly wider, policy. `--dangerously-bypass-approvals-and-sandbox` only when it is on the launch arguments and the recorded policy is still `never` plus `danger-full-access` (full access is otherwise passed as the two values). No recorded turn: the `--ask-for-approval` and `--sandbox` values on the launch arguments, if any (an unknown value is refused, the bypass switch is not passed); with none, nothing and the fork reads the Codex configuration |
 
 A recorded `bypassPermissions` is passed on only if the source was launched with `--allow-dangerously-skip-permissions`
