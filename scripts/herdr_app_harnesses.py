@@ -388,8 +388,8 @@ def quiet_since(store: Path, now: float) -> float:
 
 
 SPINNER = re.compile(r"[\u2800-\u28ff]")
-COMPOSER_TOP = re.compile(r"\s*▄{20,}")
-COMPOSER_BOTTOM = re.compile(r"\s*▀{20,}")
+COMPOSER_TOP = re.compile(r"\s*▄{3,}")
+COMPOSER_BOTTOM = re.compile(r"\s*▀{3,}")
 
 
 def cursor_screen_idle(screen: str | None) -> None:
@@ -404,9 +404,11 @@ def cursor_screen_idle(screen: str | None) -> None:
     lines = [line.rstrip() for line in screen.splitlines() if line.strip()]
     tops = [index for index, line in enumerate(lines) if COMPOSER_TOP.fullmatch(line)]
     top = tops[-1] if tops else None
-    if (top is None or top + 2 >= len(lines) or not lines[top + 1].lstrip().startswith("→")
-            or not COMPOSER_BOTTOM.fullmatch(lines[top + 2])):
-        raise Refused("Cursor's input box is not on its screen (a prompt may be waiting for an answer). Nothing was started")
+    # In a narrow pane the box's text wraps, so its bottom edge can be a few lines below the line that starts with the arrow.
+    if (top is None or top + 1 >= len(lines) or not lines[top + 1].lstrip().startswith("→")
+            or not any(COMPOSER_BOTTOM.fullmatch(line) for line in lines[top + 2:top + 5])):
+        raise Refused("Cursor's input box is not on its screen (a prompt may be waiting for an answer, or the pane is too "
+                      "narrow to show the box). Nothing was started")
     if any(SPINNER.match(line.lstrip()) for line in lines[max(0, top - 5):top]):
         raise Refused("Cursor is working: a turn is running and does not report it. Wait until it has finished, then fork "
                       "again. No input was sent")

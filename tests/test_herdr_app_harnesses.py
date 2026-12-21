@@ -526,6 +526,12 @@ class CursorTests(Workspace):
         plan = self.plan_cursor()
         self.assertEqual((plan.status, plan.mode), ("commit_required", "idle"))
 
+    def test_a_narrow_pane_wraps_the_input_box_and_is_still_read(self):
+        rows = [" ▄▄▄▄▄▄▄▄", "  → Add a", "  follow-", "  up", " ▀▀▀▀▀▀▀▀", "  Grok 4.7", "  /work"]
+        self.assertEqual(self.plan_cursor(screen="\n".join(rows) + "\n").status, "commit_required")
+        busy = [" ⠠⠛ Running", *rows]
+        self.assertIn("working", self.plan_cursor(screen="\n".join(busy) + "\n").reason)
+
     def test_an_old_spinner_far_above_the_input_box_is_not_a_running_turn(self):
         old = [" ⠠⠛ Running  62 tokens"] + [f"  line {n}" for n in range(8)]
         plan = self.plan_cursor(screen="\n".join(old) + "\n" + cursor_screen())
