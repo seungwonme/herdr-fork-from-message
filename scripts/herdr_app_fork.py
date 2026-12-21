@@ -264,6 +264,8 @@ def claude_recorded_mode(transcript: Path | str, started: datetime) -> tuple[str
     decides; without one, the nearest timestamped entry before it is a lower bound of its write time. It is
     None when that cannot be told: the timestamp is missing or unreadable, or the scan ended first.
     `started` has the one-second resolution of `ps`."""
+    # Known limit (README): "after the start" is not "by this process". `/resume` inside a running process, or a
+    # conversation open in two processes, can yield another process's mode; the transcript cannot tell them apart.
     lines = BackwardLines(transcript)
     mode: str | None = None
     for line in lines:

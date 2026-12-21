@@ -135,9 +135,18 @@ allowlisted launch options are copied (see "Native launches"): `--model`/`--effo
 permission flags. In the app the fork keeps the source conversation's permission mode (a design choice
 of the person using it). The mode comes from what the harness recorded at the source's **last turn**,
 not from the launch arguments: a source launched with bypass and later switched to a narrower mode
-(Shift+Tab) must not fork back into bypass. The one limit: a switch made after the last message is not
-visible, because neither harness records a switch until the next turn. After a resume that means a switch made
-before the first message: the fork then gets the launch mode.
+(Shift+Tab) must not fork back into bypass. Two limits remain, and either can make a fork wider than its source:
+
+1. A switch made after the last message is not visible, because neither harness records a switch until the
+   next turn. After a resume that means a switch made before the first message: the fork then gets the launch mode.
+2. The process start proves an entry was written after this process started, not that this process wrote it.
+   A conversation opened with `/resume` inside a running process, or open in two processes at once, can take the
+   newer recorded mode of another process. Checked with Claude 2.1.353: `/resume` keeps the running process's mode and
+   writes no mode entry, and the first message after it is followed by a `permission-mode` entry that still holds the
+   conversation's earlier mode (a `user` entry `auto`, then `permission-mode` `bypassPermissions`), which is the newest
+   in file order. No session-file or transcript field says when a process adopted its conversation (`nameSince`
+   follows the name, not the conversation), so the engine cannot date it. Do not fork a pane that was `/resume`d or
+   shares its conversation with another pane when the two panes are in different modes.
 
 A recorded mode is used only if the process wrote it. A resumed Claude process
 (`claude --allow-dangerously-skip-permissions --permission-mode auto --resume ID`) writes nothing until its first
