@@ -66,6 +66,7 @@ class Plan:
     child_session_id: str | None = None
     source: dict[str, Any] = field(default_factory=dict)
     note: str = ""
+    mode: str | None = None  # the window's permission mode a fork was given from the screen (Grok, Antigravity)
 
 
 def refused(reason: str, **extra: Any) -> Plan:
@@ -530,7 +531,8 @@ def plan_fork(raw: Any, env: Mapping[str, str] | None = None, *,
               commit: bool = False,
               now: Callable[[], float] = time.time,
               cursor_copy: Callable[..., str] = others.cursor_fork,
-              agy_branch: Callable[..., str] = others.agy_fork) -> Plan:
+              agy_branch: Callable[..., str] = others.agy_fork,
+              screen: str | None = None) -> Plan:
     """Plan the fork of one terminal. Cursor and Antigravity forks need a copy made first: without `commit` that copy is
     not made and the plan is `commit_required`; with it the copy exists and the plan is `ready`."""
     environment = os.environ if env is None else env
@@ -552,15 +554,16 @@ def plan_fork(raw: Any, env: Mapping[str, str] | None = None, *,
             return Plan("awaiting_selection" if picker else "ready", agent, launch_in(cwd, command), command, cwd, None,
                         source_id, None, source, note)
         if agent == "grok":
-            planned = others.plan_grok(process, list_paths, start_time, executable_of(process["pid"]), environment)
+            planned = others.plan_grok(process, list_paths, start_time, executable_of(process["pid"]), environment, screen)
         elif agent == "cursor":
             planned = others.plan_cursor(process, state, list_paths, commit, now, cursor_copy)
         else:
-            planned = others.plan_agy(process, list_paths, commit, environment, executable_of(process["pid"]), agy_branch)
+            planned = others.plan_agy(process, list_paths, commit, environment, executable_of(process["pid"]), screen, agy_branch)
         if planned.commit_required:
-            return Plan("commit_required", agent, [], [], planned.cwd, None, planned.source_id, None, source, planned.note)
+            return Plan("commit_required", agent, [], [], planned.cwd, None, planned.source_id, None, source, planned.note,
+                        planned.mode)
         return Plan("ready", agent, launch_in(planned.cwd, planned.command), planned.command, planned.cwd, None,
-                    planned.source_id, planned.child_id, source, planned.note)
+                    planned.source_id, planned.child_id, source, planned.note, planned.mode)
     except (Refused, ContractError, NativeSessionError) as exc:
         return refused(str(exc), agent=agent, source=source)
 
@@ -581,9 +584,19 @@ def fetch_snapshot(address: str, env: Mapping[str, str]) -> Any:
         raise Refused(f"Cannot read terminal {address} from herdr-core") from None
 
 
+def fetch_screen(address: str, env: Mapping[str, str]) -> str | None:
+    try:
+        return subprocess.run([hc_executable(env), "read", address], capture_output=True, text=True, check=True,
+                              timeout=15).stdout
+    except (OSError, ValueError, subprocess.SubprocessError, Refused):
+        return None
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Plan a native Panel Fork for a Herdr desktop-app terminal")
     parser.add_argument("command", choices=("plan",))
+    parser.add_argument("--screen", default=None,
+                        help="the text of the source terminal's screen (`hc read`); Grok and Antigravity modes are read from it")
     parser.add_argument("--commit", action="store_true",
                         help="make the copy a Cursor or Antigravity fork needs (without it nothing is written)")
     group = parser.add_mutually_exclusive_group(required=True)
@@ -595,7 +608,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         try:
             raw = json.loads(args.snapshot_json) if args.snapshot_json else fetch_snapshot(args.terminal, os.environ)
-            plan = plan_fork(raw, commit=args.commit)
+            screen = args.screen
+            if screen is None and args.terminal:
+                screen = fetch_screen(args.terminal, os.environ)
+            plan = plan_fork(raw, commit=args.commit, screen=screen)
         except Refused as exc:
             plan = refused(str(exc))
         except ValueError:

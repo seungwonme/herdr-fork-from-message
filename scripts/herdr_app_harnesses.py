@@ -53,6 +53,7 @@ class Planned:
     command: list[str]
     note: str
     commit_required: bool = False
+    mode: str | None = None  # the window's permission mode the fork was given, when it was read from the screen
 
 
 # --- Which harness the pane runs -----------------------------------------------------------------------------
@@ -199,14 +200,58 @@ def launch_permission_options(agent: str, argv: Sequence[str]) -> list[str]:
     return found
 
 
+def without_options(options: Sequence[str], names: Sequence[str], valued: Sequence[str]) -> list[str]:
+    """`options` (as launch_permission_options returns them) without the listed switches and valued options."""
+    kept: list[str] = []
+    skip = False
+    for item in options:
+        if skip:
+            skip = False
+        elif item in valued:
+            skip = True
+        elif item not in names:
+            kept.append(item)
+    return kept
+
+
+def last_lines(screen: str, count: int) -> list[str]:
+    return [line.rstrip() for line in screen.splitlines() if line.strip()][-count:]
+
+
 # --- Grok ---------------------------------------------------------------------------------------------------------
 
 GROK_LEASE = re.compile(rf"^(?P<home>/.+)/agent-host/session-leases/(?P<id>{UUID_RE})\.lock$")
 GROK_MODES = ("default", "plan", "ask")
+# The window shows its mode in the input box's bottom border: `Grok 4.7 (high) · plan`. Only plan and ask are recorded for
+# the session (`grok-picked-mode`); Agent, Auto-review and Always-approve are not, so the screen is the only evidence.
+# Border suffix -> (the recorded mode it has to agree with, the options that give the fork the same mode).
+GROK_BORDER = re.compile(r"─ (?P<title>[^─│╭╮╰╯]+?) ─╯$")
+GROK_WINDOW: dict[str | None, tuple[str, list[str]]] = {
+    None: ("default", ["--permission-mode", "default"]),  # no suffix: Agent
+    "always-approve": ("default", ["--always-approve"]),
+    "auto-review": ("default", ["--permission-mode", "auto"]),
+    "plan": ("plan", ["--permission-mode", "plan"]),
+    "ask": ("ask", []),  # no flag selects Ask: the fork keeps the recorded mode
+}
+
+
+def grok_window_mode(screen: str | None) -> str | None:
+    """The window's mode label from the screen (None is Agent), or a refusal."""
+    if screen is None:
+        raise Refused("The Grok pane's screen was not read, so its current approval mode cannot be copied. Nothing was started")
+    for line in last_lines(screen, 3):
+        found = GROK_BORDER.search(line)
+        if found:
+            parts = found["title"].split(" · ")
+            if parts[0].startswith("Grok") and len(parts) <= 2 and (len(parts) == 1 or parts[1] in GROK_WINDOW):
+                return parts[1] if len(parts) == 2 else None
+            break
+    raise Refused("The Grok pane's approval mode cannot be read from its screen (a dialog may be open, or it is a mode this "
+                  "fork does not know). Nothing was started")
 
 
 def plan_grok(process: Mapping[str, Any], list_paths: Callable[[int], list[str]], start_time: Callable[[int], str],
-              executable: str, env: Mapping[str, str]) -> Planned:
+              executable: str, env: Mapping[str, str], screen: str | None) -> Planned:
     pid = process["pid"]
     cwd = require_directory(process.get("cwd"), "The Grok working directory")
     leases = [match for path in list_paths(pid) if (match := GROK_LEASE.match(path))]
@@ -246,8 +291,6 @@ def plan_grok(process: Mapping[str, Any], list_paths: Callable[[int], list[str]]
     root = meta.get("latestRootBlobIdHex") if isinstance(meta, dict) else None
     if not isinstance(root, str) or not root or root.startswith(EMPTY_ROOT[:16]):
         raise Refused("This Grok conversation has no saved messages yet, so there is nothing to fork")
-    # Agent, Plan and Ask are the session's own state: a native fork opens in the source's mode. It is read to
-    # refuse a state this code does not know, not to pass it on.
     try:
         picked = (folder / "grok-picked-mode").read_text(encoding="utf-8").strip()
     except FileNotFoundError:
@@ -256,15 +299,22 @@ def plan_grok(process: Mapping[str, Any], list_paths: Callable[[int], list[str]]
         raise Refused("The Grok session's mode cannot be read. Nothing was started") from None
     if picked not in GROK_MODES:
         raise Refused(f"The Grok session is in a mode this fork does not know ({picked[:40]}). Nothing was started")
+    # What the window shows is the mode the person is in now; it has to agree with what Grok recorded, and it replaces the
+    # approval flags the source was launched with (they may have been cycled away since).
+    label = grok_window_mode(screen)
+    recorded, mode_options = GROK_WINDOW[label]
+    if recorded != picked:
+        raise Refused("The Grok window's mode does not match the mode saved for its session, so it cannot be copied. "
+                      "Nothing was started")
     argv = list(process["argv"])
     launch = fork_launch("grok", session, argv, {}, read_only=False, bridge=ROOT / "scripts/runtime_bridge.ts",
                          omp_overlay=ROOT / "scripts/read-only-omp.yml")
-    options = launch_permission_options("grok", argv)
+    options = [*without_options(launch_permission_options("grok", argv), ("--always-approve",), ("--permission-mode",)),
+               *mode_options]
     command = [absolute_program(process, "Grok", executable, env, same_file=True), *launch.argv[1:], *options]
-    note = (f"Grok's own fork keeps the session's {picked} mode; "
-            + ("approval options copied from the launch arguments" if options else "no approval option was on the launch arguments")
-            + ". Auto-review and Always-approve switched on inside the window are not recorded and are not copied")
-    return Planned(session, None, cwd, command, note)
+    shown = label or "agent"
+    note = f"approval mode copied from the window: {shown}; the other permission options come from the launch arguments"
+    return Planned(session, None, cwd, command, note, mode=shown)
 
 
 # --- Cursor Agent ---------------------------------------------------------------------------------------------------
@@ -384,6 +434,22 @@ def plan_cursor(process: Mapping[str, Any], state: Any, list_paths: Callable[[in
 # --- Antigravity --------------------------------------------------------------------------------------------------
 
 AGY_PRESENCE = re.compile(rf"^(?P<home>/.+)/presence/(?P<id>{UUID_RE})\.lock$")
+# Shift+Tab cycles Auto, Plan, (nothing shown), Accept-edits. The mode is not stored in the conversation; the footer's right
+# side shows it: `auto · Gemini Neon · high`. The stop with no label is the ask-each-time mode, which `--mode` cannot select.
+AGY_FOOTER = re.compile(r"^\s*\?\s+for shortcuts\s{2,}(?:(?P<mode>auto|plan|accept-edits) · )?[^·]+ · [A-Za-z]+$")
+
+
+def agy_window_mode(screen: str | None) -> str:
+    if screen is None:
+        raise Refused("The Antigravity pane's screen was not read, so its current mode cannot be copied. Nothing was started")
+    lines = last_lines(screen, 1)
+    found = AGY_FOOTER.match(lines[0]) if lines else None
+    if found is None:
+        raise Refused("The Antigravity pane's mode cannot be read from its screen (a dialog may be open). Nothing was started")
+    if found["mode"] is None:
+        raise Refused("This Antigravity window shows no auto, plan or accept-edits mode (press Shift+Tab to pick one), and its "
+                      "ask-each-time mode cannot be started on a fork. Nothing was started")
+    return found["mode"]
 
 
 def agy_fork(program: str, source: str, *, cwd: str, environment: Mapping[str, str]) -> str:
@@ -407,7 +473,7 @@ def agy_fork(program: str, source: str, *, cwd: str, environment: Mapping[str, s
 
 
 def plan_agy(process: Mapping[str, Any], list_paths: Callable[[int], list[str]], commit: bool, env: Mapping[str, str],
-             executable: str, fork: Callable[..., str] = agy_fork) -> Planned:
+             executable: str, screen: str | None, fork: Callable[..., str] = agy_fork) -> Planned:
     cwd = require_directory(process.get("cwd"), "The Antigravity working directory")
     # The process keeps the presence lock of its conversation for as long as it has it open. The conversation file is held
     # only while a turn runs, so it is not evidence; its existence only says there is something to fork.
@@ -423,18 +489,18 @@ def plan_agy(process: Mapping[str, Any], list_paths: Callable[[int], list[str]],
         raise Refused("This Antigravity conversation has no saved messages yet, so there is nothing to fork")
     argv = list(process["argv"])
     flags = safe_launch_flags("agy", argv)
-    options = launch_permission_options("agy", argv)
+    mode = agy_window_mode(screen)
+    options = [*without_options(launch_permission_options("agy", argv), (), ("--mode",)), "--mode", mode]
     # `agy` is a wrapper that starts the program by its full path; started directly, the program has its full path too.
     program = absolute_program(process, "Antigravity") if os.path.isabs(str(process["argv"][0])) else absolute_program(
         {"argv": [executable]}, "Antigravity")
-    note = ("nothing records an Antigravity conversation's current mode, so the permission options on its launch arguments "
-            "are copied" if options else "no permission option was on the launch arguments")
+    note = f"mode copied from the window: {mode}; the other permission options come from the launch arguments"
     if not commit:
-        return Planned(source, None, cwd, [], note, commit_required=True)
+        return Planned(source, None, cwd, [], note, commit_required=True, mode=mode)
     try:
         child = fork(program, source, cwd=cwd, environment=env)
     except NativeSessionError as exc:
         raise Refused(f"The Antigravity conversation could not be forked: {exc}. Nothing was started") from None
     if not (home / "conversations" / f"{child}.db").is_file():
         raise Refused("Antigravity did not store the forked conversation. Nothing was started")
-    return Planned(source, child, cwd, [program, *flags, *options, "--conversation", child], note)
+    return Planned(source, child, cwd, [program, *flags, *options, "--conversation", child], note, mode=mode)

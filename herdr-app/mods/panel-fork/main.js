@@ -75,12 +75,24 @@ async function readTerminal(address) {
 	}
 }
 
-async function plan(script, snapshot, commit = false) {
+// Grok and Antigravity show their approval mode only on screen. Only the bottom lines carry it, and only they are passed on.
+async function readScreen(address) {
+	const r = await hc(["read", address]);
+	if (r.code !== 0) return null;
+	return r.stdout
+		.split("\n")
+		.filter((line) => line.trim())
+		.slice(-6)
+		.join("\n");
+}
+
+async function plan(script, snapshot, commit = false, screen = null) {
 	let failure = "No Python 3.10+ interpreter could be started";
 	for (const python of PYTHONS) {
 		let r;
 		try {
 			const args = [script, "plan", "--snapshot-json", snapshot];
+			if (screen !== null) args.push(`--screen=${screen}`);
 			if (commit) args.push("--commit");
 			r = await exec(python, args, { timeout: 60000 });
 		} catch (e) {
@@ -138,7 +150,8 @@ export default class PanelFork extends View {
 			);
 		const script = await engineScript();
 		const first = await readTerminal(f.terminal);
-		let result = await plan(script, first.text);
+		const screen = await readScreen(f.terminal);
+		let result = await plan(script, first.text, false, screen);
 		if (result.status === "refused") return result.reason;
 		// The plan describes the terminal as it was a moment ago: confirm it, and the focus, still hold.
 		const again = await readTerminal(f.terminal);
@@ -147,9 +160,24 @@ export default class PanelFork extends View {
 				"The source pane changed while the fork was being prepared. Nothing was started.",
 			);
 		}
+		if (result.mode) {
+			// The plan copied a mode read from the screen (Grok, Antigravity): it has to be the mode on screen now.
+			const now = await plan(
+				script,
+				again.text,
+				false,
+				await readScreen(f.terminal),
+			);
+			if (now.status === "refused") return now.reason;
+			if (now.mode !== result.mode) {
+				throw new Refusal(
+					"The pane's mode changed while the fork was being prepared. Nothing was started.",
+				);
+			}
+		}
 		if (result.status === "commit_required") {
 			// Only now is the copy made, from the snapshot the plan was made for.
-			result = await plan(script, first.text, true);
+			result = await plan(script, first.text, true, screen);
 			if (result.status === "refused") return result.reason;
 		}
 		// `awaiting_selection` is a Codex picker pane: a command to run like `ready`.
