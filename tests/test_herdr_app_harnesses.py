@@ -51,7 +51,7 @@ def grok_screen(label=None, model="Grok 4.7 (high)"):
 
 
 def agy_screen(label="auto", model="Gemini Neon · high"):
-    """The bottom of an Antigravity window: the footer's right side carries the mode, except in its ask-each-time stop."""
+    """The bottom of an Antigravity window: the footer's right side carries the mode, except in the Shift+Tab stop with no label."""
     right = f"{label} · {model}" if label else model
     return "\n".join(["> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)", "─" * 100,
                       "? for shortcuts" + " " * (85 - len(right)) + right, ""])
@@ -264,6 +264,12 @@ class GrokTests(Workspace):
                 self.assertEqual((plan.status, plan.argv), ("refused", []))
                 self.assertIn("approval mode", plan.reason)
 
+    def test_a_title_cut_short_by_a_narrow_pane_is_refused_not_read_as_agent(self):
+        for tail in ("  ╰─ Grok 4.7 (high) ·…─╯", "  ╰───── Grok 4.7 (high) · … ─╯", "  ╰─ Grok 4.7 (hi… ─╯"):
+            with self.subTest(tail=tail):
+                plan = self.plan_grok(screen="  ╭────────╮\n  │ ❯      │\n" + tail + "\n                [unified]\n")
+                self.assertEqual((plan.status, plan.argv), ("refused", []))
+
     def test_only_the_input_box_at_the_bottom_counts(self):
         old = "  ╰" + "─" * 40 + " Grok 4.7 (high) · always-approve ─╯\n"  # a box of a message scrolled above the input box
         plan = self.plan_grok(screen=old + "\n".join(["a", "b", "c"]) + "\n" + grok_screen())
@@ -459,6 +465,7 @@ class CursorTests(Workspace):
             (dict(isRunEverything=True, approvalMode="unrestricted"), "unrestricted", ["--force"]),
             (dict(isRunEverything=False, approvalMode="unrestricted"), "allowlist", ["--force"]),
             (dict(isRunEverything=False, approvalMode="auto-review"), "allowlist", ["--auto-review"]),
+            (dict(isRunEverything=False, approvalMode="auto-review"), "auto-review", ["--auto-review"]),
             (dict(isRunEverything=False, approvalMode="allowlist"), "allowlist", []),
             (dict(isRunEverything=False, approvalMode=None), None, []),
         )
@@ -480,6 +487,15 @@ class CursorTests(Workspace):
             self.assertEqual(plan.status, "refused")
             self.assertIn("no option", plan.reason)
         self.assertEqual(self.copies, [])
+
+    def test_auto_review_is_refused_where_the_configuration_would_open_run_everything(self):
+        # Seen in a run: `--auto-review` on top of `approvalMode: unrestricted` opened Run Everything, a wider state.
+        self.meta.update(isRunEverything=False, approvalMode="auto-review")
+        self.store(SOURCE)
+        self.configured("unrestricted")
+        plan = self.plan_cursor(commit=True)
+        self.assertEqual((plan.status, plan.argv, self.copies), ("refused", [], []))
+        self.assertIn("does not narrow", plan.reason)
 
     def test_unknown_approval_values_are_refused(self):
         for recorded in (dict(approvalMode="yolo"), dict(isRunEverything="yes")):
@@ -617,12 +633,12 @@ class AntigravityTests(Workspace):
 
     def test_a_screen_that_does_not_show_a_mode_is_refused_before_a_fork_exists(self):
         dialog = "Allow this command?\n  1. Yes\n  2. No\n"
-        for name, screen in (("not read", None), ("empty", ""), ("ask-each-time stop", agy_screen(None)),
+        for name, screen in (("not read", None), ("empty", ""), ("stop with no label", agy_screen(None)),
                              ("unknown mode", agy_screen("yolo")), ("a dialog", dialog)):
             with self.subTest(name):
                 plan = self.plan_agy(commit=True, screen=screen)
                 self.assertEqual((plan.status, plan.argv, self.branched), ("refused", [], []))
-        self.assertIn("ask-each-time", self.plan_agy(screen=agy_screen(None)).reason)
+        self.assertIn("no label", self.plan_agy(screen=agy_screen(None)).reason)
 
     def test_unknown_modes_and_non_switch_values_are_refused_before_a_fork_exists(self):
         for argv in ([self.exe, "--mode", "yolo"], [self.exe, "--mode"], [self.exe, "--sandbox=maybe"]):

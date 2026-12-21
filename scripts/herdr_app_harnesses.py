@@ -244,7 +244,8 @@ def grok_window_mode(screen: str | None) -> str | None:
         found = GROK_BORDER.search(line)
         if found:
             parts = found["title"].split(" · ")
-            if parts[0].startswith("Grok") and len(parts) <= 2 and (len(parts) == 1 or parts[1] in GROK_WINDOW):
+            if ("…" not in found["title"] and parts[0].startswith("Grok") and len(parts) <= 2
+                    and (len(parts) == 1 or parts[1] in GROK_WINDOW)):
                 return parts[1] if len(parts) == 2 else None
             break
     raise Refused("The Grok pane's approval mode cannot be read from its screen (a dialog may be open, or it is a mode this "
@@ -368,6 +369,10 @@ def cursor_approval_flags(meta: Mapping[str, Any], configured: str) -> tuple[lis
     if meta.get("isRunEverything") is True or approval == "unrestricted":
         return ["--force"], "Run Everything, as the chat recorded it"
     if approval == "auto-review":
+        # Observed: with `approvalMode: unrestricted` in the configuration, `--auto-review` still opens Run Everything.
+        if configured == "unrestricted":
+            raise Refused("The chat is in Auto-review, but your Cursor configuration starts in unrestricted and `--auto-review` "
+                          "does not narrow that. Nothing was started")
         return ["--auto-review"], "Auto-review, as the chat recorded it"
     # Allowlist: no option asks for it, so it is only reachable when the configuration already is allowlist.
     if configured != "allowlist":
@@ -466,7 +471,7 @@ def plan_cursor(process: Mapping[str, Any], state: Any, list_paths: Callable[[in
 
 AGY_PRESENCE = re.compile(rf"^(?P<home>/.+)/presence/(?P<id>{UUID_RE})\.lock$")
 # Shift+Tab cycles Auto, Plan, (nothing shown), Accept-edits. The mode is not stored in the conversation; the footer's right
-# side shows it: `auto · Gemini Neon · high`. The stop with no label is the ask-each-time mode, which `--mode` cannot select.
+# side shows it: `auto · Gemini Neon · high`. The stop with no label cannot be selected with `--mode`.
 AGY_FOOTER = re.compile(r"^\s*\?\s+for shortcuts\s{2,}(?:(?P<mode>auto|plan|accept-edits) · )?[^·]+ · [A-Za-z]+$")
 
 
@@ -478,8 +483,8 @@ def agy_window_mode(screen: str | None) -> str:
     if found is None:
         raise Refused("The Antigravity pane's mode cannot be read from its screen (a dialog may be open). Nothing was started")
     if found["mode"] is None:
-        raise Refused("This Antigravity window shows no auto, plan or accept-edits mode (press Shift+Tab to pick one), and its "
-                      "ask-each-time mode cannot be started on a fork. Nothing was started")
+        raise Refused("This Antigravity window shows no mode label (press Shift+Tab to pick auto, plan or accept-edits): a "
+                      "window with no label cannot be started on a fork. Nothing was started")
     return found["mode"]
 
 
