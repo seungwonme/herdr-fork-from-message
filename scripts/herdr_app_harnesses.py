@@ -53,7 +53,7 @@ class Planned:
     command: list[str]
     note: str
     commit_required: bool = False
-    mode: str | None = None  # the window's permission mode the fork was given, when it was read from the screen
+    mode: str | None = None  # what the plan read from the screen: the window's permission mode, or Cursor's `idle`
 
 
 # --- Which harness the pane runs -----------------------------------------------------------------------------
@@ -387,9 +387,34 @@ def quiet_since(store: Path, now: float) -> float:
     return now - newest
 
 
+SPINNER = re.compile(r"[\u2800-\u28ff]")
+COMPOSER_TOP = re.compile(r"\s*▄{20,}")
+COMPOSER_BOTTOM = re.compile(r"\s*▀{20,}")
+
+
+def cursor_screen_idle(screen: str | None) -> None:
+    """Refuse unless the screen shows Cursor's input box with no running turn above it.
+
+    Cursor reports no state, and its files are quiet for long stretches inside a turn (a 35 second shell command left them
+    untouched for 30 seconds), so only the screen says whether a turn runs: it has a braille spinner line (`⠠⠛ Running`)
+    above the input box for as long as one does. A screen that is not read, or that shows something else where the input
+    box should be (an approval prompt), is not idle either."""
+    if screen is None:
+        raise Refused("Cursor does not report whether it is idle and its screen was not read. Nothing was started")
+    lines = [line.rstrip() for line in screen.splitlines() if line.strip()]
+    tops = [index for index, line in enumerate(lines) if COMPOSER_TOP.fullmatch(line)]
+    top = tops[-1] if tops else None
+    if (top is None or top + 2 >= len(lines) or not lines[top + 1].lstrip().startswith("→")
+            or not COMPOSER_BOTTOM.fullmatch(lines[top + 2])):
+        raise Refused("Cursor's input box is not on its screen (a prompt may be waiting for an answer). Nothing was started")
+    if any(SPINNER.match(line.lstrip()) for line in lines[max(0, top - 5):top]):
+        raise Refused("Cursor is working: a turn is running and does not report it. Wait until it has finished, then fork "
+                      "again. No input was sent")
+
+
 def plan_cursor(process: Mapping[str, Any], state: Any, list_paths: Callable[[int], list[str]], commit: bool,
                 now: Callable[[], float] = time.time,
-                fork: Callable[..., str] = cursor_fork) -> Planned:
+                fork: Callable[..., str] = cursor_fork, screen: str | None = None) -> Planned:
     cwd = require_directory(process.get("cwd"), "The Cursor working directory")
     stores = [match for path in list_paths(process["pid"]) if (match := CURSOR_STORE.match(path))]
     if len(stores) != 1:
@@ -402,9 +427,11 @@ def plan_cursor(process: Mapping[str, Any], state: Any, list_paths: Callable[[in
     store = config / "chats" / bucket / source / "store.db"
     if bucket != _workspace_bucket(cwd):
         raise Refused("The Cursor chat belongs to another workspace than the pane's folder. Nothing was started")
-    if state is None and quiet_since(store, now()) < QUIET_SECONDS:
-        raise Refused("Cursor wrote to this chat a moment ago and does not report whether it is idle. Wait until it has "
-                      "finished, then fork again. No input was sent")
+    if state is None:
+        cursor_screen_idle(screen)
+        if quiet_since(store, now()) < QUIET_SECONDS:
+            raise Refused("Cursor wrote to this chat a moment ago and does not report whether it is idle. Wait until it has "
+                          "finished, then fork again. No input was sent")
     meta = cursor_store_meta(store)
     if meta.get("agentId") != source:
         raise Refused("The Cursor chat's metadata does not match the chat the process holds. Nothing was started")
@@ -423,13 +450,14 @@ def plan_cursor(process: Mapping[str, Any], state: Any, list_paths: Callable[[in
     program = absolute_program(process, "Cursor Agent")
     note = f"mode {mode} comes with the chat's copy; {approval}"
     options = launch_permission_options("cursor", argv)
+    seen = "idle" if state is None else None  # read from the screen: the mod reads it again before the copy is made
     if not commit:
-        return Planned(source, None, cwd, [], note, commit_required=True)
+        return Planned(source, None, cwd, [], note, commit_required=True, mode=seen)
     try:
         child = fork(source, cwd=cwd, environment={"CURSOR_CONFIG_DIR": str(config)})
     except NativeSessionError as exc:
         raise Refused(f"The Cursor chat could not be copied: {exc}. Nothing was started") from None
-    return Planned(source, child, cwd, [program, "--resume", child, *launch, *flags, *options], note)
+    return Planned(source, child, cwd, [program, "--resume", child, *launch, *flags, *options], note, mode=seen)
 
 
 # --- Antigravity --------------------------------------------------------------------------------------------------

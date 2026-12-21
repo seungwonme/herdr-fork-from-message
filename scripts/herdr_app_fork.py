@@ -66,7 +66,7 @@ class Plan:
     child_session_id: str | None = None
     source: dict[str, Any] = field(default_factory=dict)
     note: str = ""
-    mode: str | None = None  # the window's permission mode a fork was given from the screen (Grok, Antigravity)
+    mode: str | None = None  # what the plan read from the screen: Grok's and Antigravity's mode, or Cursor's `idle`
 
 
 def refused(reason: str, **extra: Any) -> Plan:
@@ -556,7 +556,7 @@ def plan_fork(raw: Any, env: Mapping[str, str] | None = None, *,
         if agent == "grok":
             planned = others.plan_grok(process, list_paths, start_time, executable_of(process["pid"]), environment, screen)
         elif agent == "cursor":
-            planned = others.plan_cursor(process, state, list_paths, commit, now, cursor_copy)
+            planned = others.plan_cursor(process, state, list_paths, commit, now, cursor_copy, screen)
         else:
             planned = others.plan_agy(process, list_paths, commit, environment, executable_of(process["pid"]), screen, agy_branch)
         if planned.commit_required:

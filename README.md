@@ -126,7 +126,10 @@ when it switches).
 The launch arguments of the source (`--resume ID`) are never used as the fork source:
 they go stale after `/clear`, `/resume` and account copies. The source must report
 `idle` or `done`; `working` and `blocked` sources are refused and receive no input. The app reports no state
-for Cursor Agent, so a Cursor chat whose files were written in the last 5 seconds is treated as working.
+for Cursor Agent, so its screen decides: a braille spinner line above the input box (`⠠⠛ Running`) means a turn is
+running, and an input box that is not there (an approval prompt) is not idle either. A chat whose files were written in the
+last 5 seconds is also treated as working. The files alone are not enough: they stayed untouched for 30 seconds
+of a 35 second shell command. The mod reads the screen again just before the copy is made.
 
 How it works. `main.js` is thin. It reads the focused terminal with the app's own
 `hc(["get", ...])` and the last lines of its screen with `hc(["read", ...])`, runs

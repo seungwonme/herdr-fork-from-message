@@ -75,14 +75,15 @@ async function readTerminal(address) {
 	}
 }
 
-// Grok and Antigravity show their approval mode only on screen. Only the bottom lines carry it, and only they are passed on.
+// Grok and Antigravity show their approval mode only on screen, and Cursor Agent shows whether it is working only there.
+// Only the bottom lines carry that, and only they are passed on.
 async function readScreen(address) {
 	const r = await hc(["read", address]);
 	if (r.code !== 0) return null;
 	return r.stdout
 		.split("\n")
 		.filter((line) => line.trim())
-		.slice(-6)
+		.slice(-12)
 		.join("\n");
 }
 
@@ -161,7 +162,7 @@ export default class PanelFork extends View {
 			);
 		}
 		if (result.mode) {
-			// The plan copied a mode read from the screen (Grok, Antigravity): it has to be the mode on screen now.
+			// The plan read something from the screen (a mode, or Cursor being idle): the screen now has to say the same.
 			const now = await plan(
 				script,
 				again.text,

@@ -57,6 +57,22 @@ def agy_screen(label="auto", model="Gemini Neon · high"):
                       "? for shortcuts" + " " * (85 - len(right)) + right, ""])
 
 
+def cursor_screen(working=False, tip=True, composer=True, prompt=False):
+    """The bottom of a Cursor Agent window. A running turn shows a braille spinner line above the input box."""
+    rule = " " + "▄" * 120
+    lines = ["  $ ls 1s", "  done"]
+    if working:
+        lines += ["    ctrl+b twice to send to background", " ⠠⠛ Running  62 tokens"]
+    if tip:
+        lines.append("    Tip: Cursor CLI is now Grok Build! Run `cursor-agent update` to switch.")
+    if prompt:
+        lines += ["  Run this command?", "  → Run (once) (y)", "  Skip (esc)"]
+    elif composer:
+        lines += [rule, "  → Add a follow-up", " " + "▀" * 120]
+    lines += ["  Grok 4.7 256K High Fast · MAX · 7.9%    Run Everything", "  /work"]
+    return "\n".join(lines) + "\n"
+
+
 class Workspace(unittest.TestCase):
     def setUp(self):
         self.folder = tempfile.TemporaryDirectory()
@@ -376,6 +392,7 @@ class CursorTests(Workspace):
         argv = argv or [self.exe, "--use-system-ca", CURSOR_INDEX, "--resume", OTHER]
         raw = terminal(argv, app=None, state=state, cwd=str(self.cwd), name="node")
         options.setdefault("cursor_copy", self.copy)
+        options.setdefault("screen", cursor_screen())
         # Pretend the program is the node under cursor-cli.
         return self.plan(raw, executable=CURSOR_EXE, **options)
 
@@ -495,9 +512,29 @@ class CursorTests(Workspace):
         self.assertIn("a moment ago", plan.reason)
         self.assertEqual(self.plan_cursor(now=lambda: __import__("time").time() + 60).status, "commit_required")
 
-    def test_a_reported_state_is_used_instead_of_the_files(self):
+    def test_without_a_reported_state_the_screen_must_show_an_idle_input_box(self):
+        # The files stay quiet for the whole of a long shell command, so a running turn is told from its spinner line.
+        for name, screen, text in (("a turn is running", cursor_screen(working=True), "working"),
+                                   ("a turn is running with no tip line", cursor_screen(working=True, tip=False), "working"),
+                                   ("a prompt instead of the input box", cursor_screen(prompt=True), "input box"),
+                                   ("no input box", cursor_screen(composer=False), "input box"),
+                                   ("not read", None, "was not read"), ("empty", "", "input box")):
+            with self.subTest(name):
+                plan = self.plan_cursor(commit=True, screen=screen)
+                self.assertEqual((plan.status, plan.argv), ("refused", []))
+                self.assertIn(text, plan.reason)
+        plan = self.plan_cursor()
+        self.assertEqual((plan.status, plan.mode), ("commit_required", "idle"))
+
+    def test_an_old_spinner_far_above_the_input_box_is_not_a_running_turn(self):
+        old = [" ⠠⠛ Running  62 tokens"] + [f"  line {n}" for n in range(8)]
+        plan = self.plan_cursor(screen="\n".join(old) + "\n" + cursor_screen())
+        self.assertEqual(plan.status, "commit_required", plan.reason)
+
+    def test_a_reported_state_is_used_instead_of_the_files_and_the_screen(self):
         os.utime(self.config / "chats" / self.bucket / SOURCE / "store.db", None)
-        self.assertEqual(self.plan_cursor(state="idle").status, "commit_required")
+        plan = self.plan_cursor(state="idle", screen=None)
+        self.assertEqual((plan.status, plan.mode), ("commit_required", None))
         self.assertIn("idle", self.plan_cursor(state="working").reason)
 
     def test_sandbox_and_mcp_approval_switches_are_copied_and_the_rest_is_not(self):

@@ -236,7 +236,7 @@ describe("panel-fork mod", () => {
 	});
 
 	test("the bottom of the screen goes to the engine, read again for the recheck", async () => {
-		const bottom = ["l1", "l2", "l3", "l4", "l5", "l6"];
+		const bottom = Array.from({ length: 12 }, (_, i) => `l${i + 1}`);
 		const crowded = [...Array(20).fill("older"), "", ...bottom, ""].join("\n");
 		state.screens = [crowded, crowded];
 		state.engine = plan({ mode: "plan" });
