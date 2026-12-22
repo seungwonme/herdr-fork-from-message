@@ -567,25 +567,37 @@ def codex_options(process: Mapping[str, Any]) -> list[str]:
     return [item for item in argv[1:] if item != "--no-daemon"]
 
 
-def codex_mcp_servers(argv: Sequence[str]) -> list[tuple[str, str]]:
+def codex_mcp_servers(argv: Sequence[str], cwd: str, env: Mapping[str, str] | None = None) -> list[tuple[str, str]]:
     """The MCP servers Codex would load for these launch options, as (name, transport): a read-only fork disables each one.
 
-    The same query as the TUI plugin (`ForkWorkflow._codex_mcp`); the profile is the one launch option that changes the list."""
+    The same query as the TUI plugin (`ForkWorkflow._codex_mcp`). It runs in the source's folder with the environment the fork
+    gets, because a project's `.codex/config.toml` can define servers: asked anywhere else, the list would miss the ones the
+    fork (started in that folder) loads and never disables. The profile is the one launch option that changes the list.
+    An entry that cannot be read as a name and a transport is refused, not skipped: it could be a server left enabled."""
     try:
         flags = safe_launch_flags("codex", argv)
         profile = [part for index in range(0, len(flags), 2) if flags[index] in ("--profile", "-p") for part in flags[index:index + 2]]
-        result = subprocess.run(["codex", *profile, "mcp", "list", "--json"], capture_output=True, text=True, check=True, timeout=15)
+        result = subprocess.run(["codex", *profile, "mcp", "list", "--json"], capture_output=True, text=True, check=True, timeout=15,
+                                cwd=cwd, env={**os.environ, **(env or {})})
         entries = json.loads(result.stdout)
         if not isinstance(entries, list):
             raise ValueError("expected an MCP list")
-        return [(entry["name"], entry["transport"]["type"]) for entry in entries if isinstance(entry, dict) and isinstance(entry.get("name"), str)]
-    except (OSError, ValueError, KeyError, TypeError, ContractError, subprocess.SubprocessError):
+        servers = []
+        for entry in entries:
+            transport = entry.get("transport") if isinstance(entry, dict) else None
+            name = entry.get("name") if isinstance(entry, dict) else None
+            kind = transport.get("type") if isinstance(transport, dict) else None
+            if not isinstance(name, str) or not name or not isinstance(kind, str) or not kind:
+                raise ValueError("unreadable MCP entry")
+            servers.append((name, kind))
+        return servers
+    except (OSError, ValueError, TypeError, ContractError, subprocess.SubprocessError):
         raise Refused("Cannot enumerate the configured Codex MCP servers, so a read-only fork cannot disable them. Nothing was started") from None
 
 
 def plan_codex(process: Mapping[str, Any], env: Mapping[str, str], list_paths: Callable[[int], list[str]], *,
                read_only: bool = False, picker_allowed: bool = True,
-               mcp_servers: Callable[[Sequence[str]], list[tuple[str, str]]] = codex_mcp_servers,
+               mcp_servers: Callable[[Sequence[str], str, Mapping[str, str]], list[tuple[str, str]]] = codex_mcp_servers,
                ) -> tuple[str | None, str, list[str], bool, str, str]:
     """Return (source id, cwd, command, picker, note, restrictions). The app starts Codex with --no-daemon, so the fork does too.
 
@@ -607,7 +619,7 @@ def plan_codex(process: Mapping[str, Any], env: Mapping[str, str], list_paths: C
         # A plain codex has no launch arguments to lose: the native picker lets the person choose.
         return None, cwd, ["codex", "--no-daemon", "fork"], True, "no live Codex conversation was proven; choose the source in Codex's fork picker", ""
     argv = entrypoint_argv(dict(process))
-    servers = mcp_servers(argv) if read_only else []
+    servers = mcp_servers(argv, cwd, env) if read_only else []
     launch = fork_launch("codex", thread, argv, {}, read_only=read_only, mcp_servers=servers,
                          bridge=ROOT / "scripts/runtime_bridge.ts", omp_overlay=ROOT / "scripts/read-only-omp.yml")
     if read_only:
@@ -634,7 +646,7 @@ def plan_fork(raw: Any, env: Mapping[str, str] | None = None, *,
               agy_branch: Callable[..., str] = others.agy_fork,
               screen: str | None = None,
               mode: str = "fork",
-              codex_mcp: Callable[[Sequence[str]], list[tuple[str, str]]] = codex_mcp_servers) -> Plan:
+              codex_mcp: Callable[[Sequence[str], str, Mapping[str, str]], list[tuple[str, str]]] = codex_mcp_servers) -> Plan:
     """Plan the fork of one terminal. Cursor and Antigravity forks need a copy made first: without `commit` that copy is
     not made and the plan is `commit_required`; with it the copy exists and the plan is `ready`.
 

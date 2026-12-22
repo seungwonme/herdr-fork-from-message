@@ -821,7 +821,7 @@ class CodexKindsOfForkTests(unittest.TestCase):
     plan = CodexPlanTests.plan
 
     def test_a_normal_fork_never_asks_for_the_mcp_list(self):
-        def fail(argv):
+        def fail(argv, cwd, env):
             raise AssertionError("only a read-only fork needs the MCP servers")
         home, paths = codex_files(self, THREAD)
         for mode in ("fork", "message"):
@@ -834,7 +834,7 @@ class CodexKindsOfForkTests(unittest.TestCase):
         argv = ["codex", "--no-daemon", "--model", "m1", "--profile", "work", "--sandbox", "danger-full-access",
                 "--dangerously-bypass-approvals-and-sandbox", "resume", STALE]
         asked = []
-        plan = self.plan(paths, home, argv=argv, mode="read-only", codex_mcp=lambda a: asked.append(list(a)) or SERVERS)
+        plan = self.plan(paths, home, argv=argv, mode="read-only", codex_mcp=lambda a, c, e: asked.append(list(a)) or SERVERS)
         self.assertEqual(plan.status, "ready", plan.reason)
         self.assertEqual(len(asked), 1)  # asked once, with the source's launch options
         self.assertEqual(asked[0][asked[0].index("--profile") + 1], "work")
@@ -858,36 +858,67 @@ class CodexKindsOfForkTests(unittest.TestCase):
     def test_read_only_does_not_depend_on_the_recorded_policy(self):
         home, paths = codex_files(self, THREAD, turns=(turn("somethingNew", "other"),))
         self.assertEqual(self.plan(paths, home).status, "refused")
-        self.assertEqual(self.plan(paths, home, mode="read-only", codex_mcp=lambda a: []).status, "ready")
+        self.assertEqual(self.plan(paths, home, mode="read-only", codex_mcp=lambda a, c, e: []).status, "ready")
 
     def test_a_read_only_fork_that_cannot_list_the_mcp_servers_is_refused(self):
         home, paths = codex_files(self, THREAD)
 
-        def fail(argv):
+        def fail(argv, cwd, env):
             raise module.Refused("Cannot enumerate the configured Codex MCP servers. Nothing was started")
         plan = self.plan(paths, home, mode="read-only", codex_mcp=fail)
         self.assertEqual((plan.status, plan.argv, plan.command), ("refused", [], []))
 
     def test_an_unnameable_mcp_server_refuses_the_read_only_fork(self):
         home, paths = codex_files(self, THREAD)
-        plan = self.plan(paths, home, mode="read-only", codex_mcp=lambda a: [("my.server", "stdio")])
+        plan = self.plan(paths, home, mode="read-only", codex_mcp=lambda a, c, e: [("my.server", "stdio")])
         self.assertEqual((plan.status, plan.argv), ("refused", []))
         self.assertIn("punctuation", plan.reason)
 
     def test_the_mcp_query_uses_the_profile_and_refuses_when_it_fails(self):
-        done = subprocess.CompletedProcess([], 0, stdout=json.dumps([{"name": "docs", "transport": {"type": "stdio"}}, {"junk": 1}]))
+        done = subprocess.CompletedProcess([], 0, stdout=json.dumps([{"name": "docs", "transport": {"type": "stdio"}}]))
         with patch.object(module.subprocess, "run", return_value=done) as run:
-            servers = module.codex_mcp_servers(["codex", "--no-daemon", "--model", "m1", "-p", "work", "--search", "a prompt"])
+            servers = module.codex_mcp_servers(["codex", "--no-daemon", "--model", "m1", "-p", "work", "--search", "a prompt"], "/work")
         self.assertEqual(servers, [("docs", "stdio")])
         self.assertEqual(run.call_args.args[0], ["codex", "-p", "work", "mcp", "list", "--json"])
         for failure in (OSError("no codex"), subprocess.CalledProcessError(1, "codex"), subprocess.TimeoutExpired("codex", 15)):
             with patch.object(module.subprocess, "run", side_effect=failure):
                 with self.assertRaises(module.Refused):
-                    module.codex_mcp_servers(["codex"])
-        for output in ("not json", "{}", '[{"name": "x"}]'):
+                    module.codex_mcp_servers(["codex"], "/work")
+        for output in ("not json", "{}", '[{"name": "x"}]', '[{"junk": 1}]', '["x"]', '[{"name": "", "transport": {"type": "stdio"}}]',
+                       '[{"name": "x", "transport": {"type": 3}}]', '[{"name": "x", "transport": "stdio"}]',
+                       '[{"name": "docs", "transport": {"type": "stdio"}}, null]'):
             with patch.object(module.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=output)):
                 with self.assertRaises(module.Refused):
-                    module.codex_mcp_servers(["codex"])
+                    module.codex_mcp_servers(["codex"], "/work")
+
+    def test_the_mcp_query_runs_in_the_source_folder_with_the_forks_environment(self):
+        done = subprocess.CompletedProcess([], 0, stdout="[]")
+        with patch.object(module.subprocess, "run", return_value=done) as run:
+            module.codex_mcp_servers(["codex"], "/source folder", {"CODEX_HOME": "/codex home"})
+        self.assertEqual(run.call_args.kwargs["cwd"], "/source folder")
+        self.assertEqual(run.call_args.kwargs["env"]["CODEX_HOME"], "/codex home")
+
+    def test_a_project_level_mcp_server_in_the_source_folder_is_disabled_in_the_read_only_fork(self):
+        home, paths = codex_files(self, THREAD)
+        project = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(project))
+        (Path(project) / ".codex").mkdir()
+        (Path(project) / ".codex" / "config.toml").write_text('[mcp_servers.projsrv]\ncommand = "x"\n', encoding="utf-8")
+
+        def codex_list(command, **kwargs):
+            # What `codex mcp list` does: the project's config counts only when asked from that folder.
+            cwd = kwargs.get("cwd") or os.getcwd()
+            entries = [{"name": "global", "transport": {"type": "stdio"}}]
+            if (Path(cwd) / ".codex" / "config.toml").is_file():
+                entries.append({"name": "projsrv", "transport": {"type": "stdio"}})
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(entries))
+
+        raw = terminal(["codex", "--no-daemon"], app="codex", cwd=project)
+        with patch.object(module.subprocess, "run", side_effect=codex_list):
+            plan = module.plan_fork(raw, {"CODEX_HOME": home}, list_paths=lambda pid: paths, mode="read-only")
+        self.assertEqual(plan.status, "ready", plan.reason)
+        self.assertIn('mcp_servers.projsrv={command="false",enabled=false}', plan.command)
+        self.assertIn('mcp_servers.global={command="false",enabled=false}', plan.command)
 
     def test_from_message_is_the_normal_fork_plus_the_picker_keys(self):
         home, paths = codex_files(self, THREAD)
@@ -899,7 +930,7 @@ class CodexKindsOfForkTests(unittest.TestCase):
     def test_the_native_picker_is_never_opened_for_the_other_kinds(self):
         for mode in ("read-only", "message"):
             with self.subTest(mode=mode):
-                plan = self.plan([], "/unused", argv=["codex", "--no-daemon"], mode=mode, codex_mcp=lambda a: [])
+                plan = self.plan([], "/unused", argv=["codex", "--no-daemon"], mode=mode, codex_mcp=lambda a, c, e: [])
                 self.assertEqual((plan.status, plan.argv, plan.command), ("refused", [], []))
                 self.assertIn("Use the plain fork", plan.reason)
         self.assertEqual(self.plan([], "/unused", argv=["codex"]).status, "awaiting_selection")
