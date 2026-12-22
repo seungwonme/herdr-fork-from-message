@@ -35,6 +35,7 @@ import time
 from typing import Any, Callable, Mapping, Sequence
 import uuid
 
+import codex_cwd
 from agent_contracts import AGENTS, OMITTED_VALUE_FLAGS, UNAVAILABLE, VALUE_FLAGS, ContractError, fork_launch, safe_launch_flags
 from harness_identity import ForegroundNotReady, entrypoint_argv, select_process
 from herdr_app_base import (LSOF, Refused, canonical_uuid, lsof_executable, lsof_paths, parse_start, process_start_utc,
@@ -619,11 +620,20 @@ def plan_codex(process: Mapping[str, Any], env: Mapping[str, str], list_paths: C
         # A plain codex has no launch arguments to lose: the native picker lets the person choose.
         return None, cwd, ["codex", "--no-daemon", "fork"], True, "no live Codex conversation was proven; choose the source in Codex's fork picker", ""
     argv = entrypoint_argv(dict(process))
+    if read_only:
+        # One folder for the whole read-only fork: the one the MCP servers are listed in, the one the child starts in and is told
+        # (`--cd`), and the one the conversation was recorded in. If they could differ, the child could load a server never listed.
+        try:
+            cwd = codex_cwd.effective_dir(argv, cwd)
+            codex_cwd.require_same_dir(cwd, held_codex_threads(paths)[1][thread])
+        except codex_cwd.CwdError as exc:
+            raise Refused(f"{exc}. Nothing was started") from None
     servers = mcp_servers(argv, cwd, env) if read_only else []
     launch = fork_launch("codex", thread, argv, {}, read_only=read_only, mcp_servers=servers,
                          bridge=ROOT / "scripts/runtime_bridge.ts", omp_overlay=ROOT / "scripts/read-only-omp.yml")
     if read_only:
         flags, note = codex_permission_flags(argv, None, read_only=True)
+        flags = [*flags, "--cd", cwd]
     else:
         rollout = held_codex_threads(paths)[1][thread]
         flags, note = codex_permission_flags(argv, codex_recorded_policy(rollout))

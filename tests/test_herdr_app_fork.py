@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import shutil
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 import subprocess
@@ -599,7 +600,8 @@ def turn(approval="never", sandbox="danger-full-access"):
     return {"type": "turn_context", "payload": {"approval_policy": approval, "sandbox_policy": {"type": sandbox}}}
 
 
-def codex_files(test: unittest.TestCase, *threads, subagents=(), home=None, lock_only=(), turns=(turn(),)):
+def codex_files(test: unittest.TestCase, *threads, subagents=(), home=None, lock_only=(), turns=(turn(),), cwd=None, meta_cwd=None):
+    """`cwd` is the folder the conversation recorded (session header and each turn); `meta_cwd` overrides the header's alone."""
     root = tempfile.TemporaryDirectory()
     test.addCleanup(root.cleanup)
     base = Path(home or root.name)
@@ -612,16 +614,22 @@ def codex_files(test: unittest.TestCase, *threads, subagents=(), home=None, lock
         folder.mkdir(parents=True, exist_ok=True)
         rollout = folder / f"rollout-2026-12-21T02-01-11-{thread}_{SEGMENT}.jsonl"
         source = "subagent" if thread in subagents else "user"
-        entries = [{"type": "session_meta", "payload": {"id": thread, "thread_source": source}}, *turns]
+        header = {"id": thread, "thread_source": source, **({"cwd": meta_cwd or cwd} if meta_cwd or cwd else {})}
+        recorded = [{**entry, "payload": {**entry["payload"], "cwd": cwd}} if cwd and "cwd" not in entry["payload"] else entry for entry in turns]
+        entries = [{"type": "session_meta", "payload": header}, *recorded]
         rollout.write_text("".join(json.dumps(entry) + "\n" for entry in entries), encoding="utf-8")
         paths.append(str(rollout))
     return str(base), paths
 
 
 class CodexPlanTests(unittest.TestCase):
-    def plan(self, paths, home, argv=None, state="idle", env=None, list_paths=None, **options):
-        cwd = tempfile.mkdtemp()
-        self.addCleanup(lambda: Path(cwd).rmdir())
+    def workdir(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(folder, ignore_errors=True))
+        return folder
+
+    def plan(self, paths, home, argv=None, state="idle", env=None, list_paths=None, cwd=None, **options):
+        cwd = cwd or self.workdir()
         argv = argv or ["codex", "--no-daemon", "resume", STALE]
         return module.plan_fork(terminal(argv, state=state, app="codex", cwd=cwd), env or {"CODEX_HOME": home},
                                 list_paths=list_paths or (lambda pid: paths), **options)
@@ -819,6 +827,7 @@ SERVERS = [("docs", "stdio"), ("web", "streamable_http")]
 class CodexKindsOfForkTests(unittest.TestCase):
     """The TUI plugin's `read-only` and `from-message` actions, for Codex."""
     plan = CodexPlanTests.plan
+    workdir = CodexPlanTests.workdir
 
     def test_a_normal_fork_never_asks_for_the_mcp_list(self):
         def fail(argv, cwd, env):
@@ -830,18 +839,22 @@ class CodexKindsOfForkTests(unittest.TestCase):
             self.assertEqual((plan.restrictions, plan.fork_mode), ("", mode))
 
     def test_read_only_matches_the_tui_launch_and_disables_every_mcp_server(self):
-        home, paths = codex_files(self, THREAD)
+        cwd = self.workdir()
+        home, paths = codex_files(self, THREAD, cwd=cwd)
         argv = ["codex", "--no-daemon", "--model", "m1", "--profile", "work", "--sandbox", "danger-full-access",
                 "--dangerously-bypass-approvals-and-sandbox", "resume", STALE]
         asked = []
-        plan = self.plan(paths, home, argv=argv, mode="read-only", codex_mcp=lambda a, c, e: asked.append(list(a)) or SERVERS)
+        plan = self.plan(paths, home, argv=argv, cwd=cwd, mode="read-only",
+                         codex_mcp=lambda a, c, e: asked.append((list(a), c)) or SERVERS)
         self.assertEqual(plan.status, "ready", plan.reason)
-        self.assertEqual(len(asked), 1)  # asked once, with the source's launch options
-        self.assertEqual(asked[0][asked[0].index("--profile") + 1], "work")
+        self.assertEqual(len(asked), 1)  # asked once, with the source's launch options, in the folder the fork uses
+        self.assertEqual(asked[0][0][asked[0][0].index("--profile") + 1], "work")
+        self.assertEqual(asked[0][1], cwd)
         tui = module.fork_launch("codex", THREAD, ["codex", "--model", "m1", "--profile", "work"], {}, read_only=True,
                                  bridge=module.ROOT / "scripts/runtime_bridge.ts", omp_overlay=module.ROOT / "scripts/read-only-omp.yml",
                                  mcp_servers=SERVERS)
-        self.assertEqual(plan.command, ["codex", "--no-daemon", *tui.argv[1:]])
+        self.assertEqual(plan.command, ["codex", "--no-daemon", *tui.argv[1:], "--cd", cwd])
+        self.assertEqual(plan.cwd, cwd)
         self.assertEqual(plan.command[:4], ["codex", "--no-daemon", "fork", THREAD])
         self.assertEqual(plan.command[plan.command.index("--sandbox") + 1], "read-only")
         self.assertEqual(plan.command[plan.command.index("--ask-for-approval") + 1], "never")
@@ -856,21 +869,24 @@ class CodexKindsOfForkTests(unittest.TestCase):
         self.assertIn("read-only sandbox", plan.restrictions)
 
     def test_read_only_does_not_depend_on_the_recorded_policy(self):
-        home, paths = codex_files(self, THREAD, turns=(turn("somethingNew", "other"),))
-        self.assertEqual(self.plan(paths, home).status, "refused")
-        self.assertEqual(self.plan(paths, home, mode="read-only", codex_mcp=lambda a, c, e: []).status, "ready")
+        cwd = self.workdir()
+        home, paths = codex_files(self, THREAD, turns=(turn("somethingNew", "other"),), cwd=cwd)
+        self.assertEqual(self.plan(paths, home, cwd=cwd).status, "refused")
+        self.assertEqual(self.plan(paths, home, cwd=cwd, mode="read-only", codex_mcp=lambda a, c, e: []).status, "ready")
 
     def test_a_read_only_fork_that_cannot_list_the_mcp_servers_is_refused(self):
-        home, paths = codex_files(self, THREAD)
+        cwd = self.workdir()
+        home, paths = codex_files(self, THREAD, cwd=cwd)
 
         def fail(argv, cwd, env):
             raise module.Refused("Cannot enumerate the configured Codex MCP servers. Nothing was started")
-        plan = self.plan(paths, home, mode="read-only", codex_mcp=fail)
+        plan = self.plan(paths, home, cwd=cwd, mode="read-only", codex_mcp=fail)
         self.assertEqual((plan.status, plan.argv, plan.command), ("refused", [], []))
 
     def test_an_unnameable_mcp_server_refuses_the_read_only_fork(self):
-        home, paths = codex_files(self, THREAD)
-        plan = self.plan(paths, home, mode="read-only", codex_mcp=lambda a, c, e: [("my.server", "stdio")])
+        cwd = self.workdir()
+        home, paths = codex_files(self, THREAD, cwd=cwd)
+        plan = self.plan(paths, home, cwd=cwd, mode="read-only", codex_mcp=lambda a, c, e: [("my.server", "stdio")])
         self.assertEqual((plan.status, plan.argv), ("refused", []))
         self.assertIn("punctuation", plan.reason)
 
@@ -899,9 +915,8 @@ class CodexKindsOfForkTests(unittest.TestCase):
         self.assertEqual(run.call_args.kwargs["env"]["CODEX_HOME"], "/codex home")
 
     def test_a_project_level_mcp_server_in_the_source_folder_is_disabled_in_the_read_only_fork(self):
-        home, paths = codex_files(self, THREAD)
-        project = tempfile.mkdtemp()
-        self.addCleanup(lambda: __import__("shutil").rmtree(project))
+        project = self.workdir()
+        home, paths = codex_files(self, THREAD, cwd=project)
         (Path(project) / ".codex").mkdir()
         (Path(project) / ".codex" / "config.toml").write_text('[mcp_servers.projsrv]\ncommand = "x"\n', encoding="utf-8")
 
@@ -919,6 +934,76 @@ class CodexKindsOfForkTests(unittest.TestCase):
         self.assertEqual(plan.status, "ready", plan.reason)
         self.assertIn('mcp_servers.projsrv={command="false",enabled=false}', plan.command)
         self.assertIn('mcp_servers.global={command="false",enabled=false}', plan.command)
+
+    def test_the_folder_is_pinned_so_the_listed_servers_are_the_ones_the_child_loads(self):
+        # --cd on the source: that folder is asked, passed on, started in and compared with the recorded one.
+        launch_dir, process_dir = self.workdir(), self.workdir()
+        home, paths = codex_files(self, THREAD, cwd=launch_dir)
+        asked = []
+        argv = ["codex", "--no-daemon", "--cd", launch_dir, "resume", STALE]
+        plan = self.plan(paths, home, argv=argv, cwd=process_dir, mode="read-only",
+                         codex_mcp=lambda a, c, e: asked.append(c) or [])
+        self.assertEqual(plan.status, "ready", plan.reason)
+        self.assertEqual(asked, [launch_dir])
+        self.assertEqual(plan.command[-2:], ["--cd", launch_dir])
+        self.assertEqual(plan.cwd, launch_dir)
+        self.assertEqual(plan.argv[3], launch_dir)  # the wrapper starts in it too
+        for spelling in (["-C", launch_dir], [f"--cd={launch_dir}"], [f"-C{launch_dir}"]):
+            plan = self.plan(paths, home, argv=["codex", *spelling], cwd=process_dir, mode="read-only", codex_mcp=lambda a, c, e: [])
+            self.assertEqual((plan.status, plan.command[-1]), ("ready", launch_dir), spelling)
+        # The last --cd wins, and another option's value is not a flag.
+        plan = self.plan(paths, home, argv=["codex", "--cd", process_dir, "-C", launch_dir, "--name", "-C"], cwd=process_dir,
+                         mode="read-only", codex_mcp=lambda a, c, e: [])
+        self.assertEqual((plan.status, plan.command[-1]), ("ready", launch_dir), plan.reason)
+
+    def test_without_cd_the_process_folder_is_passed_explicitly(self):
+        cwd = self.workdir()
+        home, paths = codex_files(self, THREAD, cwd=cwd)
+        plan = self.plan(paths, home, cwd=cwd, mode="read-only", codex_mcp=lambda a, c, e: [])
+        self.assertEqual(plan.command[-2:], ["--cd", cwd])
+
+    def test_a_conversation_recorded_elsewhere_is_refused_for_read_only(self):
+        cwd, elsewhere = self.workdir(), self.workdir()
+        for label, files in (("turns and header", codex_files(self, THREAD, cwd=elsewhere)),
+                             ("a newer turn than the header", codex_files(self, THREAD, cwd=elsewhere, meta_cwd=cwd))):
+            home, paths = files
+            with self.subTest(label):
+                plan = self.plan(paths, home, cwd=cwd, mode="read-only", codex_mcp=lambda a, c, e: [])
+                self.assertEqual((plan.status, plan.argv, plan.command), ("refused", [], []))
+                self.assertIn("recorded in", plan.reason)
+        # With --cd the recorded folder is compared with that folder, not the process's.
+        home, paths = codex_files(self, THREAD, cwd=elsewhere)
+        plan = self.plan(paths, home, argv=["codex", "--cd", cwd], cwd=elsewhere, mode="read-only", codex_mcp=lambda a, c, e: [])
+        self.assertEqual(plan.status, "refused")
+
+    def test_the_header_folder_counts_when_no_turn_recorded_one_and_a_symlink_is_the_same_folder(self):
+        cwd = self.workdir()
+        link = Path(self.workdir()) / "link"
+        link.symlink_to(cwd)
+        home, paths = codex_files(self, THREAD, turns=(), cwd=cwd)
+        self.assertEqual(self.plan(paths, home, cwd=str(link), mode="read-only", codex_mcp=lambda a, c, e: []).status, "ready")
+        home, paths = codex_files(self, THREAD, turns=(turn(),), meta_cwd=cwd)  # turns without a folder: the header's stands
+        self.assertEqual(self.plan(paths, home, cwd=cwd, mode="read-only", codex_mcp=lambda a, c, e: []).status, "ready")
+
+    def test_a_folder_that_cannot_be_proven_is_refused_for_read_only(self):
+        cwd = self.workdir()
+        home, paths = codex_files(self, THREAD)  # records no folder at all
+        for argv in (None, ["codex", "--cd", "relative/dir"], ["codex", "--cd", "/nonexistent/folder"], ["codex", "--cd"]):
+            with self.subTest(argv=argv):
+                if argv and argv[-1] != "--cd":
+                    home, paths = codex_files(self, THREAD, cwd=cwd)
+                plan = self.plan(paths, home, argv=argv, cwd=cwd, mode="read-only", codex_mcp=lambda a, c, e: [])
+                self.assertEqual((plan.status, plan.argv), ("refused", []))
+                self.assertIn("Nothing was started", plan.reason)
+
+    def test_normal_and_message_forks_do_not_depend_on_the_recorded_folder(self):
+        cwd, elsewhere = self.workdir(), self.workdir()
+        home, paths = codex_files(self, THREAD, cwd=elsewhere)
+        for mode in ("fork", "message"):
+            plan = self.plan(paths, home, cwd=cwd, argv=["codex", "--cd", "relative"], mode=mode)
+            self.assertEqual(plan.status, "ready", plan.reason)
+            self.assertNotIn("--cd", plan.command)
+            self.assertEqual(plan.cwd, cwd)
 
     def test_from_message_is_the_normal_fork_plus_the_picker_keys(self):
         home, paths = codex_files(self, THREAD)
