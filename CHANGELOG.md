@@ -5,6 +5,7 @@ project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- App Claude forks start at the narrower permission mode when the newest `user` and `permission-mode` transcript entries, both written since the process start, disagree (for example after an in-process `/resume`). An unranked mode in a disagreement is refused.
 - Fork Grok 1.0.92 with `grok --resume ID --fork-session --session-id NEW`. Read-only and historical picker modes stay rejected.
 - Fork Cursor Agent 2026.11.22 by reading its session store, including the WAL, into a new session directory and resuming only that id. The source pane is not resumed and `/fork` is not sent. A changed or ambiguous source store discards the copy. Read-only and historical picker modes stay rejected.
 
