@@ -1,0 +1,13 @@
+{
+  "place": "none",
+  "title": "Panel Fork (right)",
+  "overlay": { "kind": "window", "frame": "none", "width": 4, "height": 4 },
+  "palette": [
+    {
+      "title": "Fork the focused agent conversation to the right now",
+      "command": "mod.open",
+      "args": { "name": "panel-fork-now" },
+      "words": "fork agent conversation split pane right now codex claude panel"
+    }
+  ]
+}

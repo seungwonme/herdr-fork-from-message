@@ -193,6 +193,15 @@ class GrokTests(Workspace):
         self.assertEqual(plan.argv[:4], ["/bin/sh", "-c", 'cd "$0" && exec "$@"', str(self.cwd)])
         self.assertEqual(plan.argv[4:], plan.command)
 
+    def test_read_only_and_message_forks_are_refused_like_the_tui_plugin(self):
+        for mode in ("read-only", "message"):
+            with self.subTest(mode=mode):
+                plan = self.plan_grok(mode=mode)
+                self.assertEqual((plan.status, plan.argv, plan.command), ("refused", [], []))
+                self.assertIn("Grok", plan.reason)
+                self.assertIn("Nothing was started", plan.reason)
+        self.assertEqual(self.plan_grok(mode="fork").status, "ready")
+
     def test_the_command_starts_the_launcher_the_source_was_started_with_never_a_bare_name(self):
         self.assertEqual(self.plan_grok().command[0], self.exe)
         # A shell starts `grok` with the bare name as argv[0]: the launcher is found by name and proven to be the same file.
@@ -478,6 +487,15 @@ class CursorTests(Workspace):
         # Pretend the program is the node under cursor-cli.
         return self.plan(raw, executable=CURSOR_EXE, **options)
 
+    def test_read_only_and_message_forks_are_refused_before_the_chat_is_copied(self):
+        for mode in ("read-only", "message"):
+            for commit in (False, True):
+                with self.subTest(mode=mode, commit=commit):
+                    plan = self.plan_cursor(commit=commit, mode=mode)
+                    self.assertEqual((plan.status, plan.argv, plan.command), ("refused", [], []))
+                    self.assertIn("Cursor", plan.reason)
+                    self.assertEqual(self.copies, [])
+
     def test_the_plan_alone_copies_nothing(self):
         plan = self.plan_cursor()
         self.assertEqual(plan.status, "commit_required", plan.reason)
@@ -678,6 +696,15 @@ class AntigravityTests(Workspace):
         options.setdefault("agy_branch", self.branch)
         options.setdefault("screen", agy_screen())
         return self.plan(raw, executable=self.exe, **options)
+
+    def test_read_only_and_message_forks_are_refused_before_the_conversation_is_branched(self):
+        for mode in ("read-only", "message"):
+            for commit in (False, True):
+                with self.subTest(mode=mode, commit=commit):
+                    plan = self.plan_agy(commit=commit, mode=mode)
+                    self.assertEqual((plan.status, plan.argv, plan.command), ("refused", [], []))
+                    self.assertIn("Antigravity", plan.reason)
+                    self.assertEqual(self.branched, [])
 
     def test_the_plan_alone_forks_nothing(self):
         plan = self.plan_agy()
