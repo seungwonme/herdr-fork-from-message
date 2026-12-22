@@ -5,9 +5,11 @@
 // fork read-only, or fork from an earlier message. The TUI plugin has the same five actions. Cmd+Option+F forks right at
 // once, with no chooser: that is the small `panel-fork-now` mod, which opens this mod's worker below.
 //
-// Choosing closes the chooser and opens this mod again as an invisible 1x1 window overlay (`props.action`) that
-// does the work and closes itself, so a chooser that Esc closes can never strand a half-made fork. Only a
-// refusal shows a dialog, with the reason.
+// Choosing a row does the work in the chooser itself: the dialog stays open with a status line until the fork has started,
+// then closes (a refusal shows its reason in the same dialog). `panel-fork-now` (Cmd+Option+F, no chooser) opens this
+// mod's `props.action` worker, a 4 px window overlay that does the same work and closes itself on every path (success,
+// refusal, error and a two-minute watchdog). It is never `keep: true`. Do not size such a window 1x1: a `width` or
+// `height` of 1 or less is a share of the window, so 1 covers all of it.
 //
 // The mod stays thin. The Python engine decides everything: it reads the terminal as `hc get` reports
 // it, finds the live session ID from the harness's own files, and returns the exact command to run for the
@@ -95,8 +97,13 @@ const ACTIONS = [
 const START_WAIT_MS = 45000;
 const START_POLL_MS = 250;
 const KEY_GAP_MS = 200;
+// A fork that is still not done after this long is given up on and its window closed, whatever it is waiting for.
+const WATCHDOG_MS = 120000;
 const FOCUS_REASON =
 	"Focus a Claude Code, Codex, Grok, Cursor Agent or Antigravity pane first.";
+
+const GAVE_UP =
+	"Panel Fork gave up after two minutes. No further key was sent; a new pane that was already started was left as it is.";
 
 const sleep = (cx, ms) => new Promise((resolve) => cx.timer.after(ms, resolve));
 
@@ -200,10 +207,11 @@ async function findChild(cx, before, sourceTerminal) {
 
 // Waits for the new pane's agent to be idle, then opens its own earlier-message picker by pressing the keys the
 // engine named. Nothing is pressed if the child is blocked, ended, not the planned program, or the source changed.
-async function openPicker(cx, planned, source, child) {
+async function openPicker(cx, planned, source, child, cancelled) {
 	let ready = false;
 	const deadline = Date.now() + START_WAIT_MS;
 	while (!ready && Date.now() < deadline) {
+		if (cancelled()) throw new Refusal(GAVE_UP);
 		const r = await hc(["get", child.terminal, "--json"]);
 		let terminal = null;
 		try {
@@ -227,6 +235,7 @@ async function openPicker(cx, planned, source, child) {
 		throw new Refusal(
 			"The forked agent was not idle and ready within 45 seconds (a dialog such as Codex's hooks review does not report as blocked). No key was sent; the new pane was left as it is. Answer what it shows and open the message picker there yourself.",
 		);
+	if (cancelled()) throw new Refusal(GAVE_UP);
 	// The source must still be the conversation that was forked.
 	const now = await readTerminal(source.terminal);
 	if (!sameSource(planned, now.json))
@@ -278,6 +287,8 @@ export default class PanelFork extends View {
 		const p = props() ?? {};
 		this.at = 0;
 		this.reason = null;
+		this.working = null;
+		this.timedOut = false;
 		// A refusal dialog only shows its reason. `herdr-app check` runs init for real and must not fork anything.
 		if (p.reason) return;
 		if (p.action) {
@@ -294,8 +305,22 @@ export default class PanelFork extends View {
 		this.handle.focus();
 	}
 
-	// The invisible overlay that does the work for one chosen action.
+	// The 4 px overlay that does the work for one chosen action.
 	work(cx, p) {
+		let finished = false;
+		cx.timer.after(WATCHDOG_MS, () => {
+			if (finished) return;
+			finished = true;
+			this.timedOut = true;
+			const overlay = props()?.overlay;
+			if (overlay) closeOverlay(overlay);
+			openOverlay({
+				mod: "panel-fork",
+				props: { reason: GAVE_UP },
+				kind: "dialog",
+				width: 480,
+			});
+		});
 		cx.spawn(async (cx) => {
 			let reason = null;
 			try {
@@ -309,9 +334,11 @@ export default class PanelFork extends View {
 						? e.message
 						: `Panel Fork failed: ${e?.message ?? e}`;
 			}
+			if (finished) return; // the watchdog already closed this window and showed its own dialog
+			finished = true;
 			const overlay = props()?.overlay;
 			if (reason) {
-				// The invisible overlay cannot grow, so the reason opens in its own dialog.
+				// The overlay is a few pixels wide and cannot grow, so the reason opens in its own dialog.
 				if (overlay) closeOverlay(overlay);
 				openOverlay({
 					mod: "panel-fork",
@@ -327,7 +354,8 @@ export default class PanelFork extends View {
 	}
 
 	// Returns null after starting the fork, or the reason it was refused.
-	async fork(cx, action, source) {
+	async fork(cx, action, source, say = () => {}) {
+		say("Reading the pane...");
 		const script = await engineScript();
 		const first = await readTerminal(source.terminal);
 		const screen = await readScreen(source.terminal);
@@ -382,6 +410,8 @@ export default class PanelFork extends View {
 				"The fork engine named no keys for the message picker. Nothing was started.",
 			);
 		}
+		if (this.timedOut) throw new Refusal(GAVE_UP);
+		say("Starting the fork...");
 		const before = new Set(panes().map((pane) => pane.pane));
 		if (action.dest === "tab") {
 			run("tab.new", {
@@ -412,26 +442,56 @@ export default class PanelFork extends View {
 				"The fork was started, but its new pane could not be identified, so no key was sent to it. Open the message picker there yourself.",
 			);
 		}
-		await openPicker(cx, result, source, child);
+		say("Waiting for the new pane's agent to be idle (up to 45 seconds)...");
+		await openPicker(cx, result, source, child, () => this.timedOut);
 		return null;
 	}
 
-	// Chooser: act on one action. The overlay it opens does the work, so this one can close at once.
+	// Chooser: do one action in this very dialog, which stays open and shows what it is doing until the fork has started, and
+	// then closes itself (or shows the reason). No window is left behind.
 	choose(id, cx) {
-		if (!this.source) {
+		if (this.working) return;
+		const action = ACTIONS.find((a) => a.id === id);
+		if (!action || !this.source) {
 			this.reason = FOCUS_REASON;
 			cx?.notify();
 			return;
 		}
-		const overlay = props()?.overlay;
-		if (overlay) closeOverlay(overlay);
-		openOverlay({
-			mod: "panel-fork",
-			props: { action: id, source: this.source },
-			kind: "window",
-			frame: "none",
-			width: 1,
-			height: 1,
+		const source = this.source;
+		this.working = action;
+		this.status = "Reading the pane...";
+		let finished = false;
+		cx.timer.after(WATCHDOG_MS, () => {
+			if (finished) return;
+			finished = true;
+			this.timedOut = true;
+			this.working = null;
+			this.reason = GAVE_UP;
+			cx.notify();
+		});
+		cx.spawn(async (cx) => {
+			let reason = null;
+			try {
+				reason = await this.fork(cx, action, source, (text) => {
+					this.status = text;
+					cx.notify();
+				});
+			} catch (e) {
+				reason =
+					e instanceof Refusal
+						? e.message
+						: `Panel Fork failed: ${e?.message ?? e}`;
+			}
+			if (finished) return;
+			finished = true;
+			this.working = null;
+			if (reason) {
+				this.reason = reason;
+				cx.notify();
+			} else {
+				const overlay = props()?.overlay;
+				if (overlay) closeOverlay(overlay);
+			}
 		});
 	}
 
@@ -441,6 +501,7 @@ export default class PanelFork extends View {
 		if (m.control || m.alt || m.platform) return false;
 		const k = e.key;
 		const close = () => closeOverlay(props()?.overlay);
+		if (this.working) return true; // a fork is being started in this dialog: keys do nothing until it ends
 		if (this.reason) return false;
 		if (k === "escape") close();
 		else if (k === "down" || k === "j") {
@@ -467,6 +528,7 @@ export default class PanelFork extends View {
 		const reason = p.reason ?? this.reason;
 		const t = theme();
 		if (reason) return this.renderReason(t, reason);
+		if (this.working) return this.renderWorking(t);
 		return v_flex()
 			.id("panel-fork-chooser")
 			.track_focus(this.handle)
@@ -528,6 +590,54 @@ export default class PanelFork extends View {
 										.child(`${a.key.toUpperCase()}  ${i + 1}`),
 								),
 						),
+					),
+			);
+	}
+
+	renderWorking(t) {
+		return v_flex()
+			.id("panel-fork-working")
+			.track_focus(this.handle)
+			.on_key_down((e, cx) => {
+				if (this.onKey(e, cx)) cx.stop_propagation();
+			})
+			.size_full()
+			.min_h(0)
+			.p(18)
+			.gap(12)
+			.rounded(8)
+			.bg(t.popover)
+			.text_color(t.foreground)
+			.child(
+				h_flex()
+					.items_center()
+					.gap(8)
+					.child(
+						div()
+							.text_size(15)
+							.text_color(t.muted)
+							.frames(["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"], 90),
+					)
+					.child(
+						div()
+							.flex_1()
+							.text_size(15)
+							.font_semibold()
+							.child(`${this.working.label}...`),
+					),
+			)
+			.child(
+				div()
+					.text_size(12.5)
+					.text_color(t.muted)
+					.child(this.status ?? ""),
+			)
+			.child(
+				div()
+					.text_size(11)
+					.text_color(t.dim)
+					.child(
+						"This window closes when the fork has started. Closing it earlier can stop the fork before it begins.",
 					),
 			);
 	}

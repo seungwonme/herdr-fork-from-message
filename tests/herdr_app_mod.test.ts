@@ -40,6 +40,7 @@ const state = {
 	spawnPane: true,
 	// A second pane appearing with the first (ambiguous).
 	spawnTwo: false,
+	timers: [] as (() => void)[],
 	// The new pane's terminal as `hc get` reports it, one answer per read (the last one repeats).
 	childStates: [] as (Terminal | null)[],
 	keysCode: 0,
@@ -145,6 +146,8 @@ const plan = (overrides: Record<string, unknown> = {}) => ({
 });
 
 type ChooserView = {
+	working: unknown;
+	status: string | null;
 	init: (props: unknown, cx: unknown) => void;
 	onKey: (e: unknown, cx: unknown) => boolean;
 	choose: (id: string, cx: unknown) => void;
@@ -161,6 +164,11 @@ const context = (spawned: { task: Promise<unknown> }) => {
 		focus_handle: () => ({ focus: () => state.calls.push(["focus"]) }),
 		timer: {
 			after: (_ms: number, fn: () => void) => {
+				// A watchdog (minutes) does not run by itself: tests fire it from `state.timers`.
+				if (_ms >= 60000) {
+					state.timers.push(fn);
+					return;
+				}
 				state.calls.push(["sleep", _ms]);
 				clock += _ms;
 				fn();
@@ -190,7 +198,7 @@ function chooser() {
 			{ key, key_char: key.length === 1 ? key : undefined, modifiers },
 			cx,
 		);
-	return { view, press, cx };
+	return { view, press, cx, spawned };
 }
 
 const called = (name: string) => state.calls.filter((call) => call[0] === name);
@@ -203,6 +211,7 @@ beforeEach(() => {
 		panes: [{ pane: "p1", terminal: "t9" }],
 		spawnPane: true,
 		spawnTwo: false,
+		timers: [],
 		childStates: [],
 		keysCode: 0,
 		focused: { pane: "p1", terminal: "t9", space: "s1" },
@@ -590,6 +599,7 @@ const fresh = () => {
 	state.panes = [{ pane: "p1", terminal: "t9" }];
 	state.spawnPane = true;
 	state.spawnTwo = false;
+	state.timers = [];
 };
 
 describe("destinations", () => {
@@ -935,58 +945,139 @@ describe("from an earlier message", () => {
 });
 
 describe("chooser", () => {
-	test("offers the TUI plugin's five actions, Enter forks right", () => {
-		const { press, view } = chooser();
+	// Runs the chooser's own work (it does the fork in its dialog) to the end.
+	const run = async (key: string) => {
+		const c = chooser();
+		const spawned = c.spawned;
+		expect(c.press(key)).toBe(true);
+		await spawned.task;
+		return c;
+	};
+
+	test("Enter forks right in the dialog itself and closes it when the fork has started", async () => {
+		const { press, view, spawned } = chooser();
 		expect(view.at).toBe(0);
 		expect(called("focus").length).toBe(1);
 		expect(press("enter")).toBe(true);
-		expect(called("closeOverlay")).toEqual([["closeOverlay", "ov1"]]);
-		expect(called("openOverlay")).toEqual([
+		expect(view.working).not.toBeNull();
+		expect(view.status).toBeTruthy();
+		expect(() => view.render()).not.toThrow(); // the status view
+		await spawned.task;
+		expect(called("run")).toEqual([
 			[
-				"openOverlay",
+				"run",
+				"pane.split",
 				{
-					mod: "panel-fork",
-					props: { action: "fork", source: SOURCE },
-					kind: "window",
-					frame: "none",
-					width: 1,
-					height: 1,
+					pane: "p1",
+					direction: "right",
+					argv: (state.engine as { argv: string[] }).argv,
 				},
 			],
 		]);
-		// Choosing only opens the worker: nothing is read, planned or started by the chooser.
-		expect(called("hc")).toEqual([]);
-		expect(called("exec")).toEqual([]);
-		expect(called("run")).toEqual([]);
+		expect(called("closeOverlay")).toEqual([["closeOverlay", "ov1"]]);
+		// No window of any size is opened or left behind by the chooser.
+		expect(called("openOverlay")).toEqual([]);
+		expect(view.working).toBeNull();
 	});
 
-	test("the keys and numbers reach exactly the plugin's action ids", () => {
+	test("a refusal is shown in the same dialog, which stays open for its Close button", async () => {
+		state.engine = { status: "refused", reason: "The source must be idle" };
+		const { view } = await run("enter");
+		expect(view.reason).toBe("The source must be idle");
+		expect(view.working).toBeNull();
+		expect(called("openOverlay")).toEqual([]);
+		expect(called("closeOverlay")).toEqual([]);
+		expect(called("run")).toEqual([]);
+		expect(() => view.render()).not.toThrow();
+	});
+
+	test("an unexpected error is shown too", async () => {
+		state.failStart = new Set([
+			"/opt/homebrew/bin/python3",
+			"/usr/local/bin/python3",
+			"python3",
+			"/usr/bin/python3",
+		]);
+		const { view } = await run("enter");
+		expect(view.reason).toContain("Cannot start");
+		expect(called("closeOverlay")).toEqual([]);
+	});
+
+	test("every row does its action from the chooser", async () => {
+		const wanted: Record<string, [string, Record<string, unknown>]> = {
+			r: ["pane.split", { pane: "p1", direction: "right" }],
+			d: ["pane.split", { pane: "p1", direction: "down" }],
+			t: ["tab.new", { space: "s1" }],
+		};
+		for (const [key, [name, args]] of Object.entries(wanted)) {
+			fresh();
+			await run(key);
+			const first = called("run")[0];
+			expect(first[1]).toBe(name);
+			expect(first[2]).toMatchObject(args);
+			expect(called("openOverlay")).toEqual([]);
+		}
+		fresh();
+		state.engine = forkPlan({
+			fork_mode: "read-only",
+			restrictions: "read tools only",
+			command: [...command, "--tools", "Read,Grep,Glob"],
+		});
+		await run("o");
+		expect(called("run").map((c) => c[1])).toEqual([
+			"pane.split",
+			"pane.rename",
+		]);
+		fresh();
+		state.engine = forkPlan({
+			fork_mode: "message",
+			after_start_keys: ["esc", "esc"],
+		});
+		state.childStates = [child("idle")];
+		await run("m");
+		expect(keysSent()).toEqual([
+			["keys", "t10", "esc"],
+			["keys", "t10", "esc"],
+		]);
+		expect(called("closeOverlay")).toEqual([["closeOverlay", "ov1"]]);
+	});
+
+	test("the keys and numbers reach exactly the plugin's action ids", async () => {
 		const plugin = readFileSync(
 			new URL("../herdr-plugin.toml", import.meta.url),
 			"utf8",
 		);
 		const ids = [...plugin.matchAll(/^id = "([a-z-]+)"$/gm)].map((m) => m[1]);
-		const reached: string[] = [];
-		for (const key of ["r", "d", "t", "o", "m", "1", "2", "3", "4", "5"]) {
-			fresh();
-			const { press } = chooser();
-			expect(press(key)).toBe(true);
-			const spec = called("openOverlay")[0][1] as { props: { action: string } };
-			reached.push(spec.props.action);
-		}
-		expect(reached.slice(0, 5)).toEqual([
+		const modes: Record<string, string> = {
+			fork: "--mode=fork",
+			"fork-down": "--mode=fork",
+			"fork-tab": "--mode=fork",
+			"read-only": "--mode=read-only",
+			"from-message": "--mode=message",
+		};
+		expect(Object.keys(modes).sort()).toEqual([...ids].sort());
+		const order = [
 			"fork",
 			"fork-down",
 			"fork-tab",
 			"read-only",
 			"from-message",
-		]);
-		expect(reached.slice(5)).toEqual(reached.slice(0, 5));
-		expect([...reached.slice(0, 5)].sort()).toEqual([...ids].sort());
+		];
+		for (const keys of [
+			["r", "d", "t", "o", "m"],
+			["1", "2", "3", "4", "5"],
+		]) {
+			for (const [i, key] of keys.entries()) {
+				fresh();
+				state.engine = forkPlan({ status: "refused", reason: "stop here" });
+				await run(key);
+				expect(called("exec")[0].some((a) => a === modes[order[i]])).toBe(true);
+			}
+		}
 	});
 
-	test("arrows and j/k move the selection and wrap, Enter takes the selected one", () => {
-		const { press, view } = chooser();
+	test("arrows and j/k move the selection and wrap, Enter takes the selected one", async () => {
+		const { press, view, spawned } = chooser();
 		press("down");
 		press("j");
 		expect(view.at).toBe(2);
@@ -994,18 +1085,34 @@ describe("chooser", () => {
 		press("k");
 		press("k");
 		expect(view.at).toBe(4); // wrapped from the top
+		state.engine = forkPlan({
+			fork_mode: "message",
+			after_start_keys: ["esc"],
+		});
+		state.childStates = [child("idle")];
 		press("enter");
-		expect(
-			(called("openOverlay")[0][1] as { props: { action: string } }).props
-				.action,
-		).toBe("from-message");
+		await spawned.task;
+		expect(called("exec")[0].some((a) => a === "--mode=message")).toBe(true);
 	});
 
-	test("Esc closes without opening anything", () => {
+	test("Esc closes without doing anything", () => {
 		const { press } = chooser();
 		expect(press("escape")).toBe(true);
 		expect(called("closeOverlay")).toEqual([["closeOverlay", "ov1"]]);
 		expect(called("openOverlay")).toEqual([]);
+		expect(called("exec")).toEqual([]);
+	});
+
+	test("while a fork is being started every key is taken and a second choice is ignored", async () => {
+		const { press, view, spawned } = chooser();
+		press("enter");
+		expect(press("escape")).toBe(true);
+		expect(press("d")).toBe(true);
+		expect(press("x")).toBe(true);
+		await spawned.task;
+		expect(called("run").length).toBe(1);
+		expect(called("closeOverlay")).toEqual([["closeOverlay", "ov1"]]); // only the success close
+		expect(view.working).toBeNull();
 	});
 
 	test("other keys and shortcuts with a modifier are left alone", () => {
@@ -1024,27 +1131,119 @@ describe("chooser", () => {
 		expect(view.reason).toContain("Focus a Claude Code");
 		expect(called("openOverlay")).toEqual([]);
 		expect(called("closeOverlay")).toEqual([]);
+		expect(called("exec")).toEqual([]);
 		expect(() => view.render()).not.toThrow();
 	});
 
-	test("the source is the pane that was focused when it opened, not a later one", () => {
-		const { press } = chooser();
+	test("the source is the pane that was focused when it opened, not a later one", async () => {
+		const { press, spawned } = chooser();
 		state.focused = { pane: "p5", terminal: "t5", space: "s2" };
+		state.focusedAfter = null;
 		press("enter");
-		expect(
-			(called("openOverlay")[0][1] as { props: { source: unknown } }).props
-				.source,
-		).toEqual(SOURCE);
+		await spawned.task;
+		// The pane read is the one that was focused when the chooser opened, and the focus moved since: nothing is started.
+		expect(reads("get")[0][2]).toBe("t9");
+		expect(called("run")).toEqual([]);
+	});
+
+	test("a fork still not started when the watchdog fires is given up on, and nothing starts later", async () => {
+		const { press, view, spawned } = chooser();
+		press("enter"); // the fork is now waiting on its first await
+		expect(state.timers.length).toBe(1);
+		state.timers[0](); // two minutes pass
+		expect(view.reason).toContain("gave up after two minutes");
+		expect(view.working).toBeNull();
+		await spawned.task; // the chain finishes: it must see the timeout before it splits
+		expect(called("run")).toEqual([]);
+		expect(called("closeOverlay")).toEqual([]);
+		expect(view.reason).toContain("gave up after two minutes");
 	});
 
 	test("renders without throwing, and herdr-app check opens it without forking", () => {
 		const { view } = chooser();
 		expect(() => view.render()).not.toThrow();
-		fresh();
+		state.calls = [];
 		state.checking = true;
 		state.props = { overlay: "ov1" };
 		chooser();
 		expect(state.calls.filter((c) => c[0] !== "focus")).toEqual([]);
+	});
+});
+
+describe("the worker window never stays open", () => {
+	const startHeld = () => {
+		state.props = worker();
+		const spawned = { task: Promise.resolve() as Promise<unknown> };
+		const view = new (PanelFork as new () => ChooserView)();
+		view.init({}, context(spawned));
+		return spawned;
+	};
+
+	test("it closes itself on success, refusal and error", async () => {
+		await start();
+		expect(called("closeOverlay")).toEqual([["closeOverlay", "ov1"]]);
+		fresh();
+		state.engine = { status: "refused", reason: "no" };
+		await start();
+		expect(called("closeOverlay")).toEqual([["closeOverlay", "ov1"]]);
+		expect(called("openOverlay").length).toBe(1);
+		fresh();
+		state.engine = forkPlan(); // a plan for the wrong kind of fork: an error path
+		state.props = worker("read-only");
+		await start();
+		expect(called("closeOverlay")).toEqual([["closeOverlay", "ov1"]]);
+	});
+
+	test("a watchdog closes it after two minutes and nothing starts afterwards", async () => {
+		const spawned = startHeld();
+		expect(state.timers.length).toBe(1);
+		state.timers[0]();
+		expect(called("closeOverlay")).toEqual([["closeOverlay", "ov1"]]);
+		expect(
+			(called("openOverlay")[0][1] as { props: { reason: string } }).props
+				.reason,
+		).toContain("gave up after two minutes");
+		await spawned.task;
+		expect(called("run")).toEqual([]);
+		// The chain that finished late neither closes nor opens anything again.
+		expect(called("closeOverlay").length).toBe(1);
+		expect(called("openOverlay").length).toBe(1);
+	});
+
+	test("a watchdog that fires after the work is done does nothing", async () => {
+		const spawned = startHeld();
+		await spawned.task;
+		state.calls = [];
+		state.timers[0]();
+		expect(state.calls).toEqual([]);
+	});
+
+	test("no window overlay in the shipped files is sized as a share of the window or kept", () => {
+		for (const file of ["panel-fork/mod.json", "panel-fork-now/mod.json"]) {
+			const mod = JSON.parse(
+				readFileSync(
+					new URL(`../herdr-app/mods/${file}`, import.meta.url),
+					"utf8",
+				),
+			);
+			if (mod.overlay.kind === "window") {
+				expect(mod.overlay.width).toBeGreaterThan(1);
+				expect(mod.overlay.height).toBeGreaterThan(1);
+			}
+			expect(mod.overlay.keep).toBeUndefined();
+		}
+		for (const file of ["panel-fork/main.js", "panel-fork-now/main.js"]) {
+			const source = readFileSync(
+				new URL(`../herdr-app/mods/${file}`, import.meta.url),
+				"utf8",
+			);
+			const code = source
+				.split("\n")
+				.filter((line) => !line.trim().startsWith("//"))
+				.join("\n");
+			expect(code).not.toMatch(/width:\s*1,/);
+			expect(code).not.toMatch(/keep:\s*true/);
+		}
 	});
 });
 
@@ -1073,8 +1272,8 @@ describe("panel-fork-now (the instant key)", () => {
 					props: { action: "fork", source: SOURCE },
 					kind: "window",
 					frame: "none",
-					width: 1,
-					height: 1,
+					width: 4,
+					height: 4,
 				},
 			],
 		]);

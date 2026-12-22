@@ -260,14 +260,24 @@ never copied, and an option's value is never read as a flag. A read-only fork do
 "Actions in the app"). The TUI plugin's `safe_launch_flags` contract is unchanged.
 
 Why the keys open overlays. `mod.open:<mod>` opens a mod as the overlay its `mod.json` describes, and takes no props, so two keys that
-behave differently are two mods: `panel-fork-now` (an invisible 1x1 window that reads the focus, opens `panel-fork`'s worker for the plain
+behave differently are two mods: `panel-fork-now` (a 4 px window that reads the focus, opens `panel-fork`'s worker for the plain
 fork and closes itself) and `panel-fork` (a dialog, the chooser). That works with plain key bindings and needs no layout change or docked
-copy. A `<mod>.<command>` binding would need a shown copy listening on `nextCommand()` in every layout. Choosing a chooser row closes the chooser
-and opens `panel-fork` again as an invisible 1x1 `window` overlay that does the work (`herdr-app check` reports that a reload strands a mod's
-pending timers and async calls; closing the chooser with Esc is assumed to do the same, so the work does not live in it). That worker stays
-open until the fork has started, or, for from-message, until the keys were pressed or given up on; a refusal opens the reason as a dialog.
-The focus is read when the key is pressed (`panel-fork-now`) or the chooser opens, and the worker stops if the focus has moved by the time
-the fork is planned.
+copy. A `<mod>.<command>` binding would need a shown copy listening on `nextCommand()` in every layout.
+
+The chooser does its work in its own dialog. Choosing a row keeps the dialog open with a spinner and a status line ("Reading the pane...",
+"Starting the fork...", "Waiting for the new pane's agent to be idle (up to 45 seconds)...") until the fork has started, then closes it; a
+refusal shows its reason in the same dialog. No window is left behind. Keys do nothing while it works, and closing the dialog earlier
+(clicking away, or `mod.open` again, which toggles) can stop the fork before it begins, because `herdr-app check` reports that a reload
+strands a mod's pending timers and async calls. A two-minute watchdog ends a fork that is still not done and shows why.
+
+Window overlays are the exception, and are kept small. `openOverlay` takes `width`/`height` "in px, or up to 1: a share of the window", so
+`width: 1, height: 1` is 100% of the window, not one pixel: measured on an isolated app instance with a visible background, a 1x1 `window`
+overlay covered the whole 2560x1640 window, while 3, 4, 6 and 10 gave 6, 8, 12 and 20 physical pixels (2x display) centered in the
+window, and 2 showed nothing. The original `panel-fork` `mod.json` declared such a 1x1 window; whether a full-window transparent overlay
+takes mouse clicks was not tested (no OS clicks are sent to a real window). The only window left is the `panel-fork-now` worker, which is 4x4,
+never `keep: true`, and closes itself on every path: success, refusal, error and the same two-minute watchdog (the reason then opens as a
+dialog). The focus is read when the key is pressed (`panel-fork-now`) or the chooser opens, and the work stops if the focus has moved by the
+time the fork is planned.
 
 ### Install
 
