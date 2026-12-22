@@ -484,7 +484,7 @@ daemon, its SessionStart hook runs in the daemon's environment, so a test pane n
 reports a session ID. `claude-proxy` and `codex-proxy` need a human terminal because
 the launchers refuse agent sessions; the tester reports `skipped` and never clears
 agent markers. It never answers trust or approval dialogs: a blocked pane fails the
-case with a screen excerpt. Pi, OMO, OpenCode, Copilot, Cursor and Grok are not covered.
+case with a screen excerpt. Pi, OMO, OpenCode, Copilot, Cursor and Grok are not covered. Live runs of Grok, Cursor Agent and Antigravity need a disposable harness home; see CONTRIBUTING "Live tests".
 
 ## Verification
 

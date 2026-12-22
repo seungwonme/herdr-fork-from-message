@@ -42,6 +42,50 @@ python3 scripts/e2e.py --agents claude,codex,omp
 Run the wrapper cases (`claude-proxy`, `codex-proxy`) from a human terminal; from
 an agent session they report `skipped`. See README "Live E2E".
 
+The isolated Herdr server does not isolate the harnesses. Grok, Cursor Agent and
+Antigravity (`agy`) write sessions, trust entries, settings and caches into their
+own homes, and may update themselves. Live tests that start them must use a
+disposable home and an allowlisted environment (`env -i`), call the binary by
+absolute path so shell aliases do not add flags, and make no model call unless the
+test needs one:
+
+| Harness | Disposable home | Auto-update off |
+| --- | --- | --- |
+| Grok | `HOME` and `GROK_HOME` | `--no-auto-update` and `GROK_DISABLE_AUTOUPDATER=1` |
+| Cursor Agent | `HOME`, `CURSOR_CONFIG_DIR` and `CURSOR_DATA_DIR`; `AGENT_CLI_CREDENTIAL_STORE=file` keeps credentials out of the Keychain | `--disable-auto-update` (hidden flag) |
+| Antigravity | `HOME` only | `AGY_CLI_DISABLE_AUTO_UPDATE=true` |
+
+- Verified by running (isolated launch to the sign-in screen, no credentials, real
+  homes diffed before and after): Grok `GROK_HOME` (config, logs, agent id) plus
+  `HOME` (`$HOME/.grok/runtime`); Cursor Agent `CURSOR_CONFIG_DIR`
+  (`cli-config.json`), `CURSOR_DATA_DIR` (`projects/`) and `HOME`
+  (`.cursor/agent-cli-state.json`, which ignores both variables). Cursor chats
+  (`chats/<md5 of cwd>`) live under `CURSOR_CONFIG_DIR` according to the bundle, not
+  observed.
+- Not run: Antigravity. It has no relocation variable (`GEMINI_CLI_HOME` is not read
+  by the binary); it resolves its home from `HOME`, which is the Go default and
+  unverified here. Its update flag is confirmed only from its own logs: with the
+  variable set it logs "Auto-update disabled", without it the updater replaces the
+  installed binary in place, which `HOME` cannot redirect. The Homebrew `agy`
+  wrapper sets the variable; launching the binary directly or from a scrubbed
+  environment does not. Grok update flags are documented only.
+- Cursor Agent also drops a `.running/<pid>` marker in its real install directory
+  even when its home is isolated; remove your stale marker after killing the test
+  process. Its background updater can also switch the `cursor-agent`, `agent` and
+  `grok` commands in `~/.local/bin`; `--disable-auto-update` gates it.
+- Grok warns when `GROK_HOME` is under `/tmp`, which macOS clears; use a path from
+  `mktemp -d` and keep it short for Cursor Agent.
+- `CLAUDE_CONFIG_DIR` and `CODEX_HOME` relocate Claude Code and Codex, and
+  `scripts/e2e.py` reads them; they were not re-verified here.
+
+If a test must use a real home, for example to make logged-in model calls, back up
+the files it can change first (Grok `config.toml`, `trusted_folders.toml` and
+`active_sessions.json`; Cursor `cli-config.json` and `agent-cli-state.json`;
+Antigravity `settings.json` and `history.jsonl`), never toggle modes or settings
+there (Grok's Shift+Tab rewrites `[ui] permission_mode` in `config.toml`), and
+delete the sessions the test created (Grok session, lease and writer entries;
+Cursor chat bucket; Antigravity conversations, brain, annotations and presence).
+
 Use a conventional commit subject such as `fix: handle changed picker marker`.
 
 ## Pull requests
