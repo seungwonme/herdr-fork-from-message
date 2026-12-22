@@ -178,7 +178,7 @@ class ForkWorkflow:
             reference = self._native_reference(pane, agent)
         if self.mode == "message" and agent not in ("claude", "codex"):
             raise ForkError("Earlier-message picker supports Claude and Codex only")
-        mcp = self._codex_mcp(process["argv"]) if agent == "codex" and self.mode == "read-only" else []
+        mcp = self._codex_mcp(process["argv"], cwd) if agent == "codex" and self.mode == "read-only" else []
         environment = {**self.env, **(owner.get("environment", {}) if owner else {})}
         if owner:
             for key in ENVIRONMENT_KEYS[agent]:
@@ -306,16 +306,28 @@ class ForkWorkflow:
                           self.destination, target["workspace_id"], target["tab_id"], cwd, "codex",
                           "native permissions; choose the source conversation in Codex's fork picker")
 
-    def _codex_mcp(self, argv: list[str]) -> list[tuple[str, str]]:
+    def _codex_mcp(self, argv: list[str], cwd: str) -> list[tuple[str, str]]:
+        """The MCP servers a read-only fork must disable. Asked in the source's folder with the plugin's environment: a project's
+        `.codex/config.toml` can define servers that the fork, started in that folder, loads but a query from elsewhere never
+        lists. An entry without a readable name and transport is refused, not skipped."""
         try:
             launch_flags = safe_launch_flags("codex", argv)
             profile = [part for index in range(0, len(launch_flags), 2) if launch_flags[index] in ("--profile", "-p") for part in launch_flags[index:index + 2]]
-            result = subprocess.run(["codex", *profile, "mcp", "list", "--json"], capture_output=True, text=True, check=True, timeout=15)
+            result = subprocess.run(["codex", *profile, "mcp", "list", "--json"], capture_output=True, text=True, check=True, timeout=15,
+                                    cwd=cwd, env={**os.environ, **self.env})
             entries = json.loads(result.stdout)
             if not isinstance(entries, list):
                 raise ValueError("expected MCP list")
-            return [(entry["name"], entry["transport"]["type"]) for entry in entries if isinstance(entry, dict) and isinstance(entry.get("name"), str)]
-        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            servers = []
+            for entry in entries:
+                name = entry.get("name") if isinstance(entry, dict) else None
+                transport = entry.get("transport") if isinstance(entry, dict) else None
+                kind = transport.get("type") if isinstance(transport, dict) else None
+                if not isinstance(name, str) or not name or not isinstance(kind, str) or not kind:
+                    raise ValueError("unreadable MCP entry")
+                servers.append((name, kind))
+            return servers
+        except (OSError, ValueError, TypeError, ContractError, subprocess.SubprocessError) as exc:
             raise ForkError("Cannot enumerate configured Codex MCP servers; refusing read-only mode") from exc
 
     def _create_target(self, source: Mapping[str, Any], cwd: str, environment: Mapping[str, str]) -> dict[str, str]:

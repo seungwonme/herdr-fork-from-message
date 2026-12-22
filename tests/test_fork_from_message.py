@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -274,6 +275,39 @@ class WorkflowTests(unittest.TestCase):
             self.workflow(client, mode="read-only").execute()
             self.assertIn("--tools", client.child_argv)
             self.assertIn("--append-system-prompt", client.child_argv)
+
+    def test_read_only_codex_lists_mcp_servers_from_the_source_folder(self):
+        with tempfile.TemporaryDirectory() as cwd:
+            (Path(cwd) / ".codex").mkdir()
+            (Path(cwd) / ".codex" / "config.toml").write_text('[mcp_servers.projsrv]\ncommand = "x"\n', encoding="utf-8")
+            asked = []
+
+            def codex_list(command, **kwargs):
+                asked.append(kwargs)
+                found = kwargs.get("cwd") or os.getcwd()
+                entries = [{"name": "global", "transport": {"type": "stdio"}}]
+                if (Path(found) / ".codex" / "config.toml").is_file():
+                    entries.append({"name": "projsrv", "transport": {"type": "stdio"}})
+                return subprocess.CompletedProcess(command, 0, stdout=json.dumps(entries))
+
+            client = FakeClient(cwd, "codex")
+            with patch.object(module.subprocess, "run", side_effect=codex_list):
+                self.workflow(client, mode="read-only").execute()
+        self.assertEqual(asked[0]["cwd"], cwd)
+        self.assertEqual(asked[0]["env"]["HERDR_SOCKET_PATH"], "/socket")
+        joined = " ".join(client.child_argv)
+        self.assertIn("mcp_servers.projsrv=", joined)
+        self.assertIn("mcp_servers.global=", joined)
+
+    def test_read_only_codex_refuses_an_unreadable_mcp_entry(self):
+        for output in ('[{"junk": 1}]', '["x"]', '[{"name": "x", "transport": {}}]', '[{"name": "x", "transport": {"type": "stdio"}}, null]', "{}", "no"):
+            with self.subTest(output=output), tempfile.TemporaryDirectory() as cwd:
+                client = FakeClient(cwd, "codex")
+                done = subprocess.CompletedProcess([], 0, stdout=output)
+                with patch.object(module.subprocess, "run", return_value=done):
+                    with self.assertRaisesRegex(module.ForkError, "refusing read-only mode"):
+                        self.workflow(client, mode="read-only").execute()
+                self.assertFalse(any(c[:2] == ("pane", "split") for c in client.calls))
 
     def test_each_destination_and_no_focus(self):
         for destination in ("tab", "workspace", "pane"):
