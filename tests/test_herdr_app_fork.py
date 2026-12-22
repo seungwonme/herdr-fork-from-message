@@ -113,7 +113,7 @@ class ClaudePlanTests(unittest.TestCase):
             ([user_entry("acceptEdits"), user_entry("plan")], "plan"),
             ([user_entry("bypassPermissions"), mode_entry("plan")], "plan"),
             ([mode_entry("plan"), user_entry("acceptEdits")], "acceptEdits"),
-            ([user_entry("plan"), mode_entry("acceptEdits"), {"type": "assistant", "permissionMode": "bypassPermissions"}], "acceptEdits"),
+            ([user_entry("acceptEdits"), mode_entry("acceptEdits"), {"type": "assistant", "permissionMode": "bypassPermissions"}], "acceptEdits"),
             ([mode_entry("bypassPermissions"), user_entry("auto"), mode_entry("auto"), mode_entry("plan")], "plan"),
         )
         for entries, expected in cases:
@@ -132,6 +132,96 @@ class ClaudePlanTests(unittest.TestCase):
         fixture = ClaudeFixture(self)
         fixture.write_transcript([user_entry("plan"), mode_entry("yolo")])
         self.assertEqual(fixture.plan().status, "refused")
+
+    def test_disagreeing_records_fork_at_the_narrower_mode_in_both_directions(self):
+        fixture = ClaudeFixture(self, modes=())
+        argv = ["claude", "--allow-dangerously-skip-permissions", "--permission-mode", "auto", "--resume", SOURCE]
+        cases = (("auto", "plan", "plan"), ("plan", "auto", "plan"),
+                 ("bypassPermissions", "auto", "auto"), ("auto", "bypassPermissions", "auto"),
+                 ("acceptEdits", "default", "default"), ("default", "acceptEdits", "default"),
+                 ("dontAsk", "plan", "dontAsk"), ("plan", "dontAsk", "dontAsk"))
+        for user, recorded, expected in cases:
+            with self.subTest(user=user, permission_mode=recorded):
+                # After an in-process /resume the first message is followed by an older mode's `permission-mode` entry.
+                fixture.write_transcript([user_entry("bypassPermissions", BEFORE), stamped(BEFORE), user_entry(user), mode_entry(recorded)])
+                plan = fixture.plan(argv=argv)
+                self.assertEqual(plan.status, "ready", plan.reason)
+                self.assertEqual(plan.command[4:-2], ["--permission-mode", expected, "--allow-dangerously-skip-permissions"])
+                self.assertIn("narrower", plan.note)
+                self.assertIn(f"message says {user}", plan.note)
+                self.assertIn(f"permission-mode entry says {recorded}", plan.note)
+
+    def test_the_narrower_mode_follows_the_documented_rank_for_every_pair(self):
+        fixture = ClaudeFixture(self, modes=())
+        rank = ("dontAsk", "plan", "default", "acceptEdits", "auto", "bypassPermissions")
+        self.assertEqual(sorted(rank), sorted(module.CLAUDE_MODES))
+        self.assertEqual(sorted(rank, key=module.CLAUDE_MODE_RANK.__getitem__), list(rank))
+        argv = ["claude", "--allow-dangerously-skip-permissions", "--permission-mode", "auto"]
+        for wide in rank:
+            for narrow in rank[:rank.index(wide)]:
+                for user, recorded in ((wide, narrow), (narrow, wide)):
+                    with self.subTest(user=user, permission_mode=recorded):
+                        fixture.write_transcript([user_entry(user), mode_entry(recorded)])
+                        plan = fixture.plan(argv=argv)
+                        self.assertEqual(plan.command[plan.command.index("--permission-mode") + 1], narrow)
+
+    def test_agreeing_records_are_used_as_they_are(self):
+        fixture = ClaudeFixture(self, modes=())
+        fixture.write_transcript([user_entry("auto"), mode_entry("auto")])
+        plan = fixture.plan(argv=["claude", "--permission-mode", "auto"])
+        self.assertEqual(plan.command[4:-2], ["--permission-mode", "auto"])
+        self.assertNotIn("narrower", plan.note)
+        self.assertIn("as the source's transcript last recorded it", plan.note)
+
+    def test_only_the_records_written_since_the_start_are_compared(self):
+        # The other kind's newest entry is an earlier process's (before the start, or never recorded): the entry
+        # written since the start stands alone, even when it is the wider one.
+        fixture = ClaudeFixture(self, modes=())
+        argv = ["claude", "--allow-dangerously-skip-permissions", "--permission-mode", "auto", "--resume", SOURCE]
+        cases = (
+            ("an older permission-mode entry", [user_entry("plan", BEFORE), stamped(BEFORE), mode_entry("plan"), user_entry("auto")], "auto"),
+            ("an older user entry", [user_entry("plan", BEFORE), stamped(AFTER), mode_entry("auto")], "auto"),
+            ("no permission-mode entry", [user_entry("plan", BEFORE), user_entry("auto")], "auto"),
+            ("no user entry", [stamped(AFTER), mode_entry("acceptEdits")], "acceptEdits"),
+        )
+        for name, entries, expected in cases:
+            with self.subTest(name):
+                fixture.write_transcript(entries)
+                plan = fixture.plan(argv=argv)
+                self.assertEqual(plan.command[4:-2], ["--permission-mode", expected, "--allow-dangerously-skip-permissions"])
+                self.assertNotIn("narrower", plan.note)
+
+    def test_a_mode_that_is_not_dated_after_the_start_is_not_compared(self):
+        # The `permission-mode` entry cannot be dated here (nothing before it has a readable timestamp), so the
+        # newest entry decides as it did before and the launch mode is not overridden by a guess.
+        fixture = ClaudeFixture(self, modes=())
+        fixture.write_transcript([mode_entry("plan"), user_entry("auto")])
+        plan = fixture.plan(argv=["claude", "--permission-mode", "acceptEdits"])
+        self.assertEqual(plan.command[4:-2], ["--permission-mode", "auto"])
+        fixture.write_transcript([user_entry("plan", "later"), mode_entry("auto")])
+        plan = fixture.plan(argv=["claude", "--permission-mode", "acceptEdits"])
+        self.assertEqual(plan.command[4:-2], ["--permission-mode", "acceptEdits"])
+        self.assertIn("timestamps", plan.note)
+
+    def test_an_unknown_mode_in_a_disagreement_is_refused_not_guessed(self):
+        fixture = ClaudeFixture(self, modes=())
+        for user, recorded in (("plan", "yolo"), ("yolo", "plan"), ("bypassPermissions", "someNewMode")):
+            with self.subTest(user=user, permission_mode=recorded):
+                fixture.write_transcript([user_entry(user), mode_entry(recorded)])
+                plan = fixture.plan()
+                self.assertEqual(plan.status, "refused")
+                self.assertEqual(plan.argv, [])
+                self.assertIn("narrower cannot be told", plan.reason)
+        fixture.write_transcript([user_entry("yolo"), mode_entry("yolo")])
+        self.assertEqual(fixture.plan().status, "refused")
+
+    def test_a_disagreement_does_not_unlock_bypass(self):
+        fixture = ClaudeFixture(self, modes=())
+        fixture.write_transcript([user_entry("bypassPermissions"), mode_entry("bypassPermissions")])
+        self.assertEqual(fixture.plan(argv=["claude", "--permission-mode", "auto"]).status, "refused")
+        fixture.write_transcript([user_entry("bypassPermissions"), mode_entry("auto")])
+        plan = fixture.plan(argv=["claude", "--permission-mode", "auto"])
+        self.assertEqual(plan.command[4:-2], ["--permission-mode", "auto"])
 
     def test_only_a_permission_mode_entry_is_enough(self):
         fixture = ClaudeFixture(self, modes=())

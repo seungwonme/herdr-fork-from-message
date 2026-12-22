@@ -158,6 +158,13 @@ PERMISSION_BARE_FLAGS = {
 }
 PERMISSION_VALUE_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
 CLAUDE_MODES = ("default", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions")
+# How much each Claude Code mode lets run without a prompt, narrowest first (Claude Code's "Choose a permission mode"
+# page). `dontAsk` is first: it denies what would prompt, so what it runs unprompted (reads and pre-approved tools)
+# is contained in every other mode's. `plan` blocks the file-edit tools until a plan is approved, where `default` asks
+# for each edit; but a planning shell command can run unprompted, so the two are close and `default` is the safer
+# one to call wider. `acceptEdits` adds edits and filesystem commands, `auto` leaves the review to a classifier, and
+# `bypassPermissions` skips the checks. The order agrees with the coarser `GROK_LAUNCH_RANK` in herdr_app_harnesses.
+CLAUDE_MODE_RANK = {"dontAsk": 0, "plan": 1, "default": 2, "acceptEdits": 3, "auto": 4, "bypassPermissions": 5}
 # The values `codex fork --help` accepts in 0.179.0, and the sandbox policy types it can name.
 CODEX_APPROVALS = ("on-request", "never")
 CODEX_SANDBOXES = ("read-only", "workspace-write", "danger-full-access")
@@ -247,8 +254,8 @@ def parse_timestamp(value: Any) -> datetime | None:
     return stamp.astimezone(timezone.utc).replace(tzinfo=None)
 
 
-def claude_recorded_mode(transcript: Path | str, started: datetime) -> tuple[str | None, bool | None]:
-    """(mode, written since the process start) for the newest `permissionMode` entry of the transcript.
+def claude_recorded_mode(transcript: Path | str, started: datetime) -> tuple[str | None, bool | None, tuple[str, str] | None]:
+    """(mode, written since the process start, disagreement) from the transcript's `permissionMode` entries.
 
     The file is append-only, so the entry nearest the end, in file order, is the newest. Two entry types
     carry the field: `user` (each message, with a timestamp) and `permission-mode` (written in a block
@@ -260,14 +267,20 @@ def claude_recorded_mode(transcript: Path | str, started: datetime) -> tuple[str
     without a mode entry, so "something was written since the start" is not enough. The entry's own timestamp
     decides; without one, the nearest timestamped entry before it is a lower bound of its write time. It is
     None when that cannot be told: the timestamp is missing or unreadable, or the scan ended first.
-    `started` has the one-second resolution of `ps`."""
+    `started` has the one-second resolution of `ps`.
+
+    The newest `user` entry and the newest `permission-mode` entry can disagree (see the README). When both were
+    written since the start, the narrower of the two modes is returned and the third value is the pair
+    (user mode, permission-mode mode); either mode that is not in `CLAUDE_MODE_RANK` is refused, because which
+    is narrower cannot be told. In every other case the newest entry alone decides and the third value is None."""
     # Known limit (README): "after the start" is not "by this process". `/resume` inside a running process, or a
     # conversation open in two processes, can yield another process's mode; the transcript cannot tell them apart.
     lines = BackwardLines(transcript)
-    mode: str | None = None
+    entries: dict[str, list[Any]] = {}  # entry type -> [mode, written]; insertion order is newest first
+    pending: list[str] = []  # entry types still waiting for a timestamp at or before their position
     for line in lines:
-        wants_mode = mode is None and b'"permissionMode"' in line
-        if not wants_mode and (mode is None or b'"timestamp"' not in line):
+        has_mode = b'"permissionMode"' in line
+        if not (has_mode and len(entries) < 2) and not (pending and b'"timestamp"' in line):
             continue
         try:
             record = json.loads(line)
@@ -275,21 +288,43 @@ def claude_recorded_mode(transcript: Path | str, started: datetime) -> tuple[str
             continue
         if not isinstance(record, dict):
             continue
-        if wants_mode:
-            if record.get("type") not in ("user", "permission-mode") or not isinstance(record.get("permissionMode"), str):
-                continue
-            mode = record["permissionMode"]
-        if "timestamp" in record:  # the mode entry's own, else the nearest one before it
+        kind = record.get("type")
+        if has_mode and kind in ("user", "permission-mode") and kind not in entries and isinstance(record.get("permissionMode"), str):
+            entries[kind] = [record["permissionMode"], None]
+            pending.append(kind)
+        if "timestamp" in record and (pending or has_mode):  # the mode entry's own, else the nearest one before it
             stamp = parse_timestamp(record["timestamp"])
-            return mode, None if stamp is None else stamp >= started
-    if mode is None and not lines.complete:
-        raise Refused("The source's permission mode was not found in the last part of its transcript. Nothing was started")
-    return mode, None
+            written = None if stamp is None else stamp >= started
+            for waiting in pending:
+                entries[waiting][1] = written
+            # Entries before this one are not newer than it: once it is undated or from before the start, nothing
+            # more can have been written since the start (an undated one is read as "unknown", as one entry was).
+            if (pending and written is not True) or (stamp is not None and not written):
+                break
+            pending.clear()
+        if len(entries) == 2 and not pending:
+            break
+    if not entries:
+        if not lines.complete:
+            raise Refused("The source's permission mode was not found in the last part of its transcript. Nothing was started")
+        return None, None, None
+    newest, newest_written = next(iter(entries.values()))
+    if len(entries) == 2 and all(written is True for _, written in entries.values()):
+        user, recorded = entries["user"][0], entries["permission-mode"][0]
+        if user != recorded:
+            if user not in CLAUDE_MODE_RANK or recorded not in CLAUDE_MODE_RANK:
+                raise Refused(f"The source's transcript records two different permission modes ({user[:40]} and {recorded[:40]}) "
+                              "and one of them is not one this fork knows, so the narrower cannot be told. Nothing was started")
+            return min(user, recorded, key=CLAUDE_MODE_RANK.__getitem__), True, (user, recorded)
+    return newest, newest_written, None
 
 
 def claude_permission_flags(argv: Sequence[str], recorded: str | None, *, read_only: bool = False,
-                            origin: str = "recorded") -> tuple[list[str], str]:
+                            origin: str = "recorded", disagreement: tuple[str, str] | None = None) -> tuple[list[str], str]:
     """Flags and a note. The mode is the recorded one; the bypass switch only if the source had it.
+
+    `disagreement` is the pair of modes (message, permission-mode entry) when `recorded` is the narrower of two that
+    differ; it only changes the note.
 
     `origin` says how far the transcript can be trusted: "recorded" (this process wrote it), "restarted"
     (nothing written since this process started, so the transcript's mode belongs to an earlier process) or
@@ -317,6 +352,11 @@ def claude_permission_flags(argv: Sequence[str], recorded: str | None, *, read_o
     if recorded == "bypassPermissions" and not (switches or declared.get("--permission-mode") == "bypassPermissions"):
         raise Refused("The source's transcript records bypassPermissions, but it was not launched with a bypass option, "
                       "so that mode cannot be verified. Nothing was started")
+    if disagreement is not None:
+        user, entry = disagreement
+        return ["--permission-mode", recorded, *switches], (
+            f"permission mode {recorded}, the narrower of two modes the source's transcript last recorded since this process started "
+            f"(its newest message says {user}, its newest permission-mode entry says {entry}); the fork keeps the narrower one")
     return ["--permission-mode", recorded, *switches], f"permission mode {recorded}, as the source's transcript last recorded it"
 
 
@@ -419,9 +459,9 @@ def plan_claude(process: Mapping[str, Any], env: Mapping[str, str], start_time: 
     child_id = str(uuid.uuid4())
     argv = entrypoint_argv(dict(process))
     # read_claude_session verified procStart against ps, so it parses.
-    recorded, written = claude_recorded_mode(transcript, parse_start(session["procStart"]))
+    recorded, written, disagreement = claude_recorded_mode(transcript, parse_start(session["procStart"]))
     origin = "recorded" if written or recorded is None else "unknown" if written is None else "restarted"
-    flags, note = claude_permission_flags(argv, recorded if origin == "recorded" else None, origin=origin)
+    flags, note = claude_permission_flags(argv, recorded if origin == "recorded" else None, origin=origin, disagreement=disagreement)
     command = [*launch.argv, *flags, "--session-id", child_id]
     # The session file is the only identity source: confirm it did not change while planning.
     again = read_claude_session(config, process["pid"], start_time)

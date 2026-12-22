@@ -162,12 +162,23 @@ not from the launch arguments: a source launched with bypass and later switched 
    next turn. After a resume that means a switch made before the first message: the fork then gets the launch mode.
 2. The process start proves an entry was written after this process started, not that this process wrote it.
    A conversation opened with `/resume` inside a running process, or open in two processes at once, can take the
-   newer recorded mode of another process. Checked with Claude 2.1.353: `/resume` keeps the running process's mode and
+   recorded mode of another process. Checked with Claude 2.1.353: `/resume` keeps the running process's mode and
    writes no mode entry, and the first message after it is followed by a `permission-mode` entry that still holds the
-   conversation's earlier mode (a `user` entry `auto`, then `permission-mode` `bypassPermissions`), which is the newest
-   in file order. No session-file or transcript field says when a process adopted its conversation (`nameSince`
-   follows the name, not the conversation), so the engine cannot date it. Do not fork a pane that was `/resume`d or
-   shares its conversation with another pane when the two panes are in different modes.
+   conversation's earlier mode (a `user` entry `auto`, then `permission-mode` `bypassPermissions`). No session-file or
+   transcript field says when a process adopted its conversation (`nameSince` follows the name, not the conversation),
+   so the engine cannot tell whose entry is whose. Instead of guessing, it forks with the **narrower** mode when the
+   newest `user` entry and the newest `permission-mode` entry, both written since the process start, name different
+   modes, and the plan's note names both. The order, narrowest first, is `dontAsk`, `plan`, `default`, `acceptEdits`,
+   `auto`, `bypassPermissions` (`CLAUDE_MODE_RANK`, from Claude Code's "Choose a permission mode" page, which lists
+   what each mode runs without asking): `dontAsk` denies what would prompt, so what it runs is contained in every
+   other mode's; `plan` blocks the file-edit tools until a plan is approved, where `default` asks for each edit
+   (a planning shell command can run unprompted, so those two are the closest call); `acceptEdits` adds edits and
+   filesystem commands, `auto` hands the review to a classifier, and `bypassPermissions` skips the checks. A
+   disagreement involving a mode outside that list is refused. The trade-off: the two records also differ when the
+   person switched mode (Shift+Tab) after the last message, so a switch to a wider mode forks at the older, narrower
+   mode until the next message; a switch to a narrower mode is kept. A fork of a pane that shares its conversation
+   with another pane in a different mode is still a guess: the narrower record is the source's own only when the
+   source is the narrower pane.
 
 A recorded mode is used only if the process wrote it. A resumed Claude process
 (`claude --allow-dangerously-skip-permissions --permission-mode auto --resume ID`) writes nothing until its first
@@ -183,7 +194,7 @@ rather than guessed. The code is `claude_permission_flags` and
 
 | Harness | Recorded value (newest wins) | Passed to the fork |
 | --- | --- | --- |
-| Claude Code | `permissionMode` of the newest `type: "user"` or `type: "permission-mode"` transcript entry, in file order. One of `default`, `acceptEdits`, `plan`, `auto`, `dontAsk`, `bypassPermissions`; anything else is refused | `--permission-mode <recorded>`, plus `--allow-dangerously-skip-permissions` only when it is on the source's launch arguments. Entry older than the process start, no entry, or timestamps unreadable: the `--permission-mode` on the launch arguments, if any (an unknown value is refused); with none, no `--permission-mode` and the fork uses your configured default (refused when the timestamps are unreadable) |
+| Claude Code | `permissionMode` of the newest `type: "user"` or `type: "permission-mode"` transcript entry, in file order; when the newest of each, both written since the process start, differ, the narrower of the two (limit 2 above). One of `default`, `acceptEdits`, `plan`, `auto`, `dontAsk`, `bypassPermissions`; anything else is refused | `--permission-mode <recorded>`, plus `--allow-dangerously-skip-permissions` only when it is on the source's launch arguments. Entry older than the process start, no entry, or timestamps unreadable: the `--permission-mode` on the launch arguments, if any (an unknown value is refused); with none, no `--permission-mode` and the fork uses your configured default (refused when the timestamps are unreadable) |
 | Grok | The window's mode from the bottom edge of its input box (`Grok 4.7 (high) · plan`): no suffix is Agent, otherwise `always-approve`, `auto-review`, `plan` or `ask`. The mod reads the screen (`hc read`); only a line that starts with `╰`, ends with `╯`, sits right under a `│ ... │` box line of the same width and is among the last rows counts, so the same words printed in a message do not. Only Plan and Ask are also recorded for the session (`grok-picked-mode`); the two must agree or the fork is refused. **The screen is used only within the launch ceiling** (below) | `--always-approve`, `--permission-mode auto`, `--permission-mode default` (Agent) or `--permission-mode plan`; Ask has no flag, and Grok's own `--fork-session` keeps the recorded mode. They replace the `--always-approve`/`--yolo`/`--permission-mode` on the launch arguments. `--sandbox`, `--allow`, `--deny`, `--tools` and `--disallowed-tools` are copied from the launch arguments (a missing or unknown value is refused). Grok itself may save a mode switch made in a window (Shift+Tab) to `[ui] permission_mode` in `~/.grok/config.toml`; starting a fork with `--permission-mode` or `--always-approve` did not change that file in tests |
 | Cursor Agent | The chat's store metadata: `mode` (`default`, `plan`, `debug`, `search`; anything else is refused) travels with the copy, and a resumed chat opens in it. `isRunEverything` and `approvalMode` (`allowlist`, `unrestricted`, `auto-review`) say the approval state | The metadata follows `/run-everything` and `/auto-review` in the window at once. `--force` for Run Everything, `--auto-review` for Auto-review. No option can narrow the `approvalMode` configured in `~/.cursor/cli-config.json`: a chat in command approval (allowlist) is refused unless the configuration is allowlist too, and an Auto-review chat is refused when the configuration is `unrestricted` (`--auto-review` was observed to open Run Everything there). `--sandbox enabled\|disabled` and `--approve-mcps` are copied from the launch arguments |
 | Antigravity | The window's mode from the right side of the footer (`auto · Gemini Neon · high`, also `plan` and `accept-edits`). The mod reads the screen (`hc read`); the footer has to be the last row, right under the rule above it, in exactly that layout. The conversation file does not record the mode (a Shift+Tab change leaves it byte-identical). The Shift+Tab stop that shows no mode label cannot be started with `--mode`, so it is refused, as is a screen that is not read or shows a dialog. **The screen is used only within the launch ceiling** (below) | `--mode auto\|plan\|accept-edits` from the screen, replacing the `--mode` on the launch arguments. `--dangerously-skip-permissions` and `--sandbox` are copied from the launch arguments, in `-x` and `--x` spellings. The mode is checked before the conversation is branched |
