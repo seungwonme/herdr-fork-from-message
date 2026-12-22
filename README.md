@@ -102,9 +102,46 @@ python3 scripts/fork_from_message.py --session default --pane <pane-id> --no-foc
 The desktop app (`herdr-app`, terminals hosted by herdr-core `hc`) has no plugin
 API and none of the `HERDR_*` context the TUI plugin relies on. The `panel-fork` mod
 in `herdr-app/mods/panel-fork/` does the same job there: with a Claude Code, Codex, Grok,
-Cursor Agent or Antigravity pane focused, one key press opens a fork of that conversation in a new pane
-to the right, in the source session's folder. There is no picker and no dialog.
-A dialog appears only when the fork is refused, and it states the reason.
+Cursor Agent or Antigravity pane focused, `Cmd+Option+F` opens a small chooser with the TUI plugin's five actions
+(next section). Enter takes the first one, a fork in a new pane to the right in the source session's folder, so
+the old one-key fork is now two keys. A dialog appears when a fork is refused, and it states the reason.
+
+### Actions in the app
+
+| Chooser row (keys) | TUI action | What it does in the app |
+| --- | --- | --- |
+| Fork right (`R`, `1`, Enter) | `fork` | `pane.split` to the right. Unchanged from before the chooser |
+| Fork down (`D`, `2`) | `fork-down` | The same fork, `pane.split` below |
+| Fork into a new tab (`T`, `3`) | `fork-tab` | The same fork in a new tab of the source's space (`tab.new`) |
+| Fork read-only (`O`, `4`) | `read-only` | Claude Code and Codex only: the TUI plugin's read-only launch (see below), to the right, in a pane titled `Panel Fork (read-only)` |
+| Fork from an earlier message (`M`, `5`) | `from-message` | Claude Code and Codex only: a normal fork to the right, then the agent's own earlier-message picker is opened in the new pane |
+
+Up/Down or `J`/`K` move, Esc closes. Every action runs the normal checks first (idle source, live session
+proof, source unchanged while planning), and all five use the same engine: `herdr_app_fork.py plan --mode fork|read-only|message`.
+The mod asks for one kind and refuses an answer that is another kind, so an engine that does not know a
+mode (an old checkout) can never turn a read-only request into a normal fork.
+
+Read-only is exactly the TUI plugin's `fork_launch(read_only=True)`. Claude Code: `--tools Read,Grep,Glob
+--permission-mode plan --strict-mcp-config --mcp-config {"mcpServers":{}} --settings {"disableAllHooks":true}` plus the
+read-only policy prompt. Codex: `--sandbox read-only --ask-for-approval never`, network, apps, hooks, multi-agent and the
+shell tool off, and every configured MCP server disabled (listed with `codex mcp list --json`, as the TUI plugin does;
+when that list cannot be read the fork is refused). A read-only fork does not inherit the source's permission mode, so
+a bypass source never reaches it and an unreadable recorded mode cannot block it. The mod also refuses to start a read-only
+plan whose command lacks the restrictions. Grok, Cursor Agent and Antigravity are refused, as in the TUI plugin
+(`Read-only mode is not supported ...: native guard support has not been verified`), before any chat copy or conversation branch is made.
+A plain `codex` with no proven thread (the native picker case) is refused for read-only and from-message, because the picker
+would start the child without the restrictions or the keys.
+
+From-message needs the earlier-message picker, which only Claude Code (rewind menu, `esc esc`) and Codex
+(transcript overlay in backtrack mode, `ctrl+t` then `esc`) have; the other three harnesses are refused, as in the TUI plugin.
+The app has no API for choosing a message, so, as in the TUI plugin, the person picks the message in the new
+pane. After the split the mod finds the one new pane, waits (up to 45 seconds) until its terminal runs the planned command
+and reports `idle` or `done`, checks the source pane is still the same, and presses the engine's keys with
+`hc keys <new terminal>` (never `terminal.send_key`, which would go to the focused pane). It sends nothing, and leaves the pane
+as it is, when the child is `blocked`, ended, not the planned program, the source changed, the new pane cannot be
+identified, or 45 seconds pass. Codex's "Hooks need review" dialog does not report as blocked, so a Codex fork from a configuration
+with untrusted hooks times out with that explanation; answer the dialog and press `ctrl+t`, `esc` yourself. The read-only action is
+unaffected because it turns hooks off.
 
 | Harness | In the app | Live session ID comes from |
 | --- | --- | --- |
@@ -215,14 +252,16 @@ A recorded `bypassPermissions` is passed on only if the source was launched with
 or `--permission-mode bypassPermissions`; otherwise the fork is refused, because that mode cannot be verified.
 The launch arguments still decide which options apply at all. A listed option with a missing or malformed value
 is refused. Prompts, credentials, `--resume`/`--continue`/`--session-id` values and every unknown flag are
-never copied, and an option's value is never read as a flag. A read-only fork would not inherit any of this (the
-app does not expose read-only mode). The TUI plugin's `safe_launch_flags` contract is unchanged.
+never copied, and an option's value is never read as a flag. A read-only fork does not inherit any of this (see
+"Actions in the app"). The TUI plugin's `safe_launch_flags` contract is unchanged.
 
-Why the key opens an overlay. `mod.open:panel-fork` opens the mod as an invisible 1x1
-frameless window overlay (`mod.json`), the mod forks, and it closes itself. That works with
-the stock `cmd-alt-f` binding and needs no layout change or docked copy. A
-`<mod>.<command>` binding would need a shown copy listening on `nextCommand()` in every layout.
-A `window` overlay does not take the keyboard or dim the screen.
+Why the key opens an overlay. `mod.open:panel-fork` opens the mod as a dialog (`mod.json`), which is the chooser.
+That works with the stock `cmd-alt-f` binding and needs no layout change or docked copy. A `<mod>.<command>` binding
+would need a shown copy listening on `nextCommand()` in every layout. Choosing a row closes the chooser and opens
+the same mod as an invisible 1x1 `window` overlay that does the work (Herdr's `herdr-app check` reports that a reload strands a mod's pending timers and async calls; closing the chooser
+with Esc is assumed to do the same, so the work does not live in it). That worker stays open until the fork has started,
+or, for from-message, until the keys were pressed or given up on; a refusal opens the reason as a dialog. The chooser
+reads the focused pane when it opens and the worker stops if the focus has moved by the time the fork is planned.
 
 ### Install
 
@@ -282,6 +321,16 @@ The mod also adds a command palette entry. To remove it, delete
 - Both panes share files; a conversation fork is **not a Git worktree**.
 
 ### Verification
+
+Verified live for the actions in this section on an isolated app instance and core (`HERDR_APP_HOME`, `HC_SESSION`, scratch
+`XDG_*`, started with `open -g -n`), with a Claude Code (`--model haiku`) and a Codex source that had each been given a codeword:
+fork down and fork into a tab (Claude: new tab and pane in the source folder, argv exactly as planned), read-only for both
+(Claude: plan mode with the restricted tools, a `Panel Fork (read-only)` pane title; Codex: `--sandbox read-only` with every MCP server
+disabled), from-message for Claude (the Rewind menu opened in the new pane, the source untouched), and Codex's picker keys
+(`ctrl+t`, `esc` opened Codex's "Browsing ... rewind" view, pressed by hand because the hooks dialog stopped the automatic path).
+Codex from-message was refused by the wait and sent no key, as described above. The chooser's focus capture was checked with a probe mod
+(a dialog holding the keyboard leaves `focused()` on the source pane) and its layout with `herdr-app shot`. The chooser's
+own key handling is verified by the mod tests only: OS key events were not sent to the window. `tab.new` was also run with a folder containing a space, a quote and `$HOME` and arguments with spaces, quotes, `$HOME` and JSON: all arrived literally. Not run: Codex from-message with the hooks dialog answered, and `mod.open` pressed again while a from-message wait is running (it toggles, so it most likely closes the waiting overlay and with it the key presses).
 
 `./scripts/check.sh` runs the engine tests (`tests/test_herdr_app_fork.py`, `tests/test_herdr_app_harnesses.py`), the mod test with a
 recorded `herdr` module (`tests/herdr_app_mod.test.ts`) and `herdr-app check` on the mod. The window

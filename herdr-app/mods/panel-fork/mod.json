@@ -1,13 +1,13 @@
 {
   "place": "none",
   "title": "Panel Fork",
-  "overlay": { "kind": "window", "frame": "none", "width": 1, "height": 1 },
+  "overlay": { "kind": "dialog", "width": 420, "height": 316 },
   "palette": [
     {
-      "title": "Fork the focused agent conversation into a new pane",
+      "title": "Fork the focused agent conversation (right, down, tab, read-only, from a message)",
       "command": "mod.open",
       "args": { "name": "panel-fork" },
-      "words": "fork agent conversation split pane codex claude panel"
+      "words": "fork agent conversation split pane tab read-only message codex claude panel"
     }
   ]
 }

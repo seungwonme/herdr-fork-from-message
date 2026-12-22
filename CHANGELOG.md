@@ -5,6 +5,7 @@ project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- App `panel-fork` mod: `Cmd+Option+F` opens a chooser with the TUI plugin's five actions: fork right (Enter), fork down, fork into a new tab, fork read-only and fork from an earlier message. Read-only (Claude Code and Codex) uses the TUI plugin's restrictions and ignores the source's permission mode; from-message (Claude Code and Codex) forks, waits for the new pane's agent to be idle, then opens the agent's own message picker in that pane only. Other harnesses are refused for both, before any copy or branch. The engine takes `plan --mode fork|read-only|message`; the mod refuses an answer of another kind. Normal-fork permission rules are unchanged.
 - App Claude forks start at the narrower permission mode when the newest `user` and `permission-mode` transcript entries, both written since the process start, disagree (for example after an in-process `/resume`). An unranked mode in a disagreement is refused.
 - Fork Grok 1.0.92 with `grok --resume ID --fork-session --session-id NEW`. Read-only and historical picker modes stay rejected.
 - Fork Cursor Agent 2026.11.22 by reading its session store, including the WAL, into a new session directory and resuming only that id. The source pane is not resumed and `/fork` is not sent. A changed or ambiguous source store discards the copy. Read-only and historical picker modes stay rejected.

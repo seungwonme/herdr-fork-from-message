@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import { readFileSync } from "node:fs";
 
 // The mod runs inside the Herdr app against its `herdr` module. Replace that
 // module with a recorder so the mod's decisions can be checked without a window.
@@ -10,11 +11,38 @@ type Terminal = {
 };
 type Call = [string, ...unknown[]];
 
+// The mod's waits run on `Date.now()`: a fake clock the mocked timer advances.
+let clock = 0;
+const realNow = Date.now;
+Date.now = () => clock;
+afterAll(() => {
+	Date.now = realNow;
+});
+
+const SOURCE = { pane: "p1", terminal: "t9", space: "s1" };
+const worker = (action = "fork") => ({
+	overlay: "ov1",
+	action,
+	source: SOURCE,
+});
+
 const state = {
 	calls: [] as Call[],
-	focused: null as { pane: string | null; terminal: string | null } | null,
+	focused: null as {
+		pane: string | null;
+		terminal: string | null;
+		space?: string;
+	} | null,
 	focusedAfter: null as { pane: string | null } | null,
 	terminals: [] as Terminal[],
+	// What the app lists after a split or tab: the new pane, unless a test says it cannot be found.
+	panes: [] as { pane: string; terminal: string | null }[],
+	spawnPane: true,
+	// A second pane appearing with the first (ambiguous).
+	spawnTwo: false,
+	// The new pane's terminal as `hc get` reports it, one answer per read (the last one repeats).
+	childStates: [] as (Terminal | null)[],
+	keysCode: 0,
 	screens: [] as string[],
 	engine: {} as Record<string, unknown>,
 	engines: [] as Record<string, unknown>[],
@@ -22,7 +50,6 @@ const state = {
 	enginePathFile: null as string | null,
 	checking: false,
 	props: { overlay: "ov1" } as Record<string, unknown>,
-	focusReads: 0,
 };
 
 const chain: unknown = new Proxy(() => chain, {
@@ -41,13 +68,8 @@ mock.module("herdr", () => ({
 	checking: () => state.checking,
 	props: () => state.props,
 	theme: () => new Proxy({}, { get: () => "#000000" }),
-	focused: () => {
-		state.focusReads += 1;
-		// The first read starts the fork; the later one is the recheck.
-		return state.focusReads === 1
-			? state.focused
-			: (state.focusedAfter ?? state.focused);
-	},
+	focused: () => state.focusedAfter ?? state.focused,
+	panes: () => state.panes,
 	readTextFile: async (path: string) => {
 		state.calls.push(["readTextFile", path]);
 		return state.enginePathFile;
@@ -56,6 +78,18 @@ mock.module("herdr", () => ({
 		state.calls.push(["hc", ...args]);
 		if (args[0] === "read") {
 			return { code: 0, stdout: state.screens.shift() ?? "screen", stderr: "" };
+		}
+		if (args[0] === "keys") {
+			return { code: state.keysCode, stdout: "", stderr: "keys failed" };
+		}
+		if (args[0] === "get" && args[1] === "t10") {
+			const next =
+				state.childStates.length > 1
+					? state.childStates.shift()
+					: state.childStates[0];
+			return next
+				? { code: 0, stdout: JSON.stringify(next), stderr: "" }
+				: { code: 1, stdout: "", stderr: "no such terminal" };
 		}
 		const terminal = state.terminals.shift();
 		return { code: 0, stdout: JSON.stringify(terminal), stderr: "" };
@@ -66,7 +100,14 @@ mock.module("herdr", () => ({
 		const answer = state.engines.shift() ?? state.engine;
 		return { code: 0, stdout: JSON.stringify(answer), stderr: "" };
 	},
-	run: (name: string, args: unknown) => state.calls.push(["run", name, args]),
+	run: (name: string, args: unknown) => {
+		state.calls.push(["run", name, args]);
+		if (state.spawnPane && (name === "pane.split" || name === "tab.new")) {
+			state.panes.push({ pane: "p2", terminal: "t10" });
+			if (state.spawnTwo) state.panes.push({ pane: "p3", terminal: "t11" });
+		}
+		return null;
+	},
 	openOverlay: (spec: unknown) => state.calls.push(["openOverlay", spec]),
 	closeOverlay: (id: string) => state.calls.push(["closeOverlay", id]),
 }));
@@ -100,42 +141,77 @@ const plan = (overrides: Record<string, unknown> = {}) => ({
 	...overrides,
 });
 
-async function start() {
-	let task: Promise<unknown> = Promise.resolve();
-	const view = new (
-		PanelFork as new () => {
-			init: (props: unknown, cx: unknown) => void;
-		}
-	)();
-	view.init(
-		{},
-		{
-			spawn: (fn: (cx: unknown) => Promise<unknown>) => {
-				task = fn({ notify: () => {} });
-			},
-			notify: () => {},
+type ChooserView = {
+	init: (props: unknown, cx: unknown) => void;
+	onKey: (e: unknown, cx: unknown) => boolean;
+	choose: (id: string, cx: unknown) => void;
+	render: () => unknown;
+	at: number;
+	reason: string | null;
+};
+const context = (spawned: { task: Promise<unknown> }) => {
+	const cx = {
+		spawn: (fn: (cx: unknown) => Promise<unknown>) => {
+			spawned.task = fn(cx);
 		},
-	);
-	await task;
+		notify: () => {},
+		focus_handle: () => ({ focus: () => state.calls.push(["focus"]) }),
+		timer: {
+			after: (_ms: number, fn: () => void) => {
+				state.calls.push(["sleep", _ms]);
+				clock += _ms;
+				fn();
+			},
+		},
+	};
+	return cx;
+};
+
+// Opens the invisible overlay that does the work for one action.
+async function start() {
+	const spawned = { task: Promise.resolve() as Promise<unknown> };
+	const view = new (PanelFork as new () => ChooserView)();
+	view.init({}, context(spawned));
+	await spawned.task;
+}
+
+// Opens the chooser. Keys go to `view.onKey`.
+function chooser() {
+	state.props = { overlay: "ov1" };
+	const spawned = { task: Promise.resolve() as Promise<unknown> };
+	const cx = context(spawned);
+	const view = new (PanelFork as new () => ChooserView)();
+	view.init({}, cx);
+	const press = (key: string, modifiers: Record<string, boolean> = {}) =>
+		view.onKey(
+			{ key, key_char: key.length === 1 ? key : undefined, modifiers },
+			cx,
+		);
+	return { view, press, cx };
 }
 
 const called = (name: string) => state.calls.filter((call) => call[0] === name);
 const reads = (what: string) => called("hc").filter((call) => call[1] === what);
 
 beforeEach(() => {
+	clock = 0;
 	Object.assign(state, {
 		calls: [],
-		focused: { pane: "p1", terminal: "t9" },
+		panes: [{ pane: "p1", terminal: "t9" }],
+		spawnPane: true,
+		spawnTwo: false,
+		childStates: [],
+		keysCode: 0,
+		focused: { pane: "p1", terminal: "t9", space: "s1" },
 		focusedAfter: null,
-		terminals: [terminal(), terminal()],
+		terminals: [terminal(), terminal(), terminal()],
 		screens: [],
 		engine: plan(),
 		engines: [],
 		failStart: new Set<string>(),
 		enginePathFile: null,
 		checking: false,
-		props: { overlay: "ov1" },
-		focusReads: 0,
+		props: worker(),
 	});
 });
 
@@ -368,19 +444,9 @@ describe("panel-fork mod", () => {
 		]);
 	});
 
-	test("nothing focused refuses before reading any terminal", async () => {
-		state.focused = { pane: null, terminal: null };
-		await start();
-		expect(called("hc")).toEqual([]);
-		expect(called("exec")).toEqual([]);
-		expect(called("run")).toEqual([]);
-		expect(called("openOverlay").length).toBe(1);
-	});
-
 	test("a source that changed while planning is not forked", async () => {
 		for (const changed of [terminal("idle", 8), terminal("working")]) {
 			state.calls = [];
-			state.focusReads = 0;
 			state.terminals = [terminal(), changed];
 			await start();
 			expect(called("run")).toEqual([]);
@@ -436,9 +502,545 @@ describe("panel-fork mod", () => {
 
 	test("the refusal dialog renders without throwing", () => {
 		state.props = { overlay: "ov2", reason: "nope" };
-		const view = new (PanelFork as new () => { render: () => unknown })();
+		const view = new (PanelFork as new () => ChooserView)();
+		view.init({}, context({ task: Promise.resolve() }));
 		expect(() => view.render()).not.toThrow();
+		expect(state.calls).toEqual([]);
+		state.props = worker();
+		const idle = new (PanelFork as new () => ChooserView)();
+		expect(() => idle.render()).not.toThrow();
+	});
+
+	test("every engine call names the kind of fork", async () => {
+		state.engines = [
+			plan({ status: "commit_required", argv: [], mode: "auto" }),
+			plan({ status: "commit_required", argv: [], mode: "auto" }),
+			plan({ mode: "auto" }),
+		];
+		await start();
+		const modes = called("exec").map((call) =>
+			call.filter((a) => typeof a === "string" && a.startsWith("--mode=")),
+		);
+		expect(modes).toEqual([["--mode=fork"], ["--mode=fork"], ["--mode=fork"]]);
+	});
+
+	test("a stale engine that ignores the kind is refused, never run as a plain fork", async () => {
+		state.props = worker("read-only");
+		state.engine = plan({
+			restrictions: "read tools only",
+			argv: [
+				"/bin/sh",
+				"-c",
+				'cd "$0" && exec "$@"',
+				"/work",
+				"claude",
+				"--tools",
+				"Read,Grep,Glob",
+			],
+			command: ["claude", "--tools", "Read,Grep,Glob"],
+		}); // no fork_mode: the engine did not know the kind
+		await start();
+		expect(called("run")).toEqual([]);
+		expect(
+			(called("openOverlay")[0][1] as { props: { reason: string } }).props
+				.reason,
+		).toContain("Nothing was started");
+	});
+});
+
+const command = [
+	"claude",
+	"--resume",
+	"SRC",
+	"--fork-session",
+	"--session-id",
+	"CHILD",
+];
+const forkPlan = (overrides: Record<string, unknown> = {}) =>
+	plan({
+		fork_mode: "fork",
+		command,
+		child_session_id: "CHILD",
+		argv: ["/bin/sh", "-c", 'cd "$0" && exec "$@"', "/work", ...command],
+		restrictions: "",
+		after_start_keys: [],
+		...overrides,
+	});
+const child = (
+	stateName: string | null,
+	argv = command,
+): Terminal & { state: string } => ({
+	address: "t10",
+	state: "live",
+	foreground: { pid: 99, argv },
+	status: stateName ? { state: stateName } : null,
+});
+const reason = () =>
+	(called("openOverlay")[0]?.[1] as { props: { reason: string } } | undefined)
+		?.props.reason;
+const keysSent = () => reads("keys").map((call) => call.slice(1));
+
+// Starts the next case of a test that runs the overlay more than once.
+const fresh = () => {
+	state.calls = [];
+	state.terminals = [terminal(), terminal(), terminal()];
+	state.panes = [{ pane: "p1", terminal: "t9" }];
+	state.spawnPane = true;
+	state.spawnTwo = false;
+};
+
+describe("destinations", () => {
+	test("fork down splits below", async () => {
+		state.props = worker("fork-down");
+		await start();
+		expect(called("run")).toEqual([
+			[
+				"run",
+				"pane.split",
+				{
+					pane: "p1",
+					direction: "down",
+					argv: (state.engine as { argv: string[] }).argv,
+				},
+			],
+		]);
+		expect(called("closeOverlay")).toEqual([["closeOverlay", "ov1"]]);
+		expect(keysSent()).toEqual([]);
+	});
+
+	test("fork into a tab opens a tab in the source's space and splits nothing", async () => {
+		state.props = worker("fork-tab");
+		await start();
+		expect(called("run")).toEqual([
+			[
+				"run",
+				"tab.new",
+				{ space: "s1", argv: (state.engine as { argv: string[] }).argv },
+			],
+		]);
+		expect(called("closeOverlay")).toEqual([["closeOverlay", "ov1"]]);
+	});
+
+	test("down and tab are still checked against the source like a right split", async () => {
+		for (const action of ["fork-down", "fork-tab"]) {
+			fresh();
+			state.props = worker(action);
+			state.terminals = [terminal(), terminal("working")];
+			await start();
+			expect(called("run")).toEqual([]);
+			expect(called("openOverlay").length).toBe(1);
+		}
+	});
+
+	test("an unknown action starts nothing", async () => {
+		state.props = worker("fork-up");
+		await start();
+		expect(
+			state.calls.filter((c) => c[0] === "run" || c[0] === "exec"),
+		).toEqual([]);
+		expect(called("openOverlay").length).toBe(1);
+	});
+});
+
+describe("read-only", () => {
+	const readOnly = (overrides: Record<string, unknown> = {}) =>
+		forkPlan({
+			fork_mode: "read-only",
+			restrictions: "built-in Read/Grep/Glob only; MCP and hooks disabled",
+			command: [
+				...command,
+				"--tools",
+				"Read,Grep,Glob",
+				"--permission-mode",
+				"plan",
+			],
+			argv: [
+				"/bin/sh",
+				"-c",
+				'cd "$0" && exec "$@"',
+				"/work",
+				...command,
+				"--tools",
+				"Read,Grep,Glob",
+				"--permission-mode",
+				"plan",
+			],
+			...overrides,
+		});
+
+	test("asks the engine for a read-only plan, splits right and labels the new pane", async () => {
+		state.props = worker("read-only");
+		state.engine = readOnly();
+		await start();
+		expect(called("exec")[0].some((a) => a === "--mode=read-only")).toBe(true);
+		expect(called("run")).toEqual([
+			[
+				"run",
+				"pane.split",
+				{
+					pane: "p1",
+					direction: "right",
+					argv: (state.engine as { argv: string[] }).argv,
+				},
+			],
+			["run", "pane.rename", { pane: "p2", name: "Panel Fork (read-only)" }],
+		]);
+		expect(keysSent()).toEqual([]);
+		expect(called("closeOverlay")).toEqual([["closeOverlay", "ov1"]]);
+	});
+
+	test("a read-only plan whose command lacks the restrictions is never started", async () => {
+		state.props = worker("read-only");
+		for (const broken of [
+			readOnly({ restrictions: "" }),
+			readOnly({
+				command: command,
+				argv: ["/bin/sh", "-c", "x", "/work", ...command],
+			}),
+			readOnly({ command: [...command, "--tools", "Bash"] }),
+		]) {
+			fresh();
+			state.engine = broken;
+			await start();
+			expect(called("run")).toEqual([]);
+			expect(reason()).toContain("no read-only restrictions");
+		}
+	});
+
+	test("a Codex read-only plan is recognised by its sandbox", async () => {
+		state.props = worker("read-only");
+		const codex = [
+			"codex",
+			"--no-daemon",
+			"fork",
+			"T",
+			"--sandbox",
+			"read-only",
+			"--ask-for-approval",
+			"never",
+		];
+		state.engine = readOnly({
+			command: codex,
+			argv: ["/bin/sh", "-c", "x", "/work", ...codex],
+		});
+		await start();
+		expect(called("run")[0][1]).toBe("pane.split");
+		const wide = [
+			"codex",
+			"--no-daemon",
+			"fork",
+			"T",
+			"--sandbox",
+			"danger-full-access",
+		];
+		fresh();
+		state.panes = [{ pane: "p1", terminal: "t9" }];
+		state.engine = readOnly({
+			command: wide,
+			argv: ["/bin/sh", "-c", "x", "/work", ...wide],
+		});
+		await start();
+		expect(called("run")).toEqual([]);
+	});
+
+	test("a harness the engine refuses for read-only creates nothing", async () => {
+		state.props = worker("read-only");
+		state.engine = {
+			status: "refused",
+			reason: "Read-only fork is not supported for Grok. Nothing was started",
+		};
+		await start();
+		expect(called("run")).toEqual([]);
+		expect(reason()).toContain("Read-only fork is not supported for Grok");
+	});
+});
+
+describe("from an earlier message", () => {
+	const message = (overrides: Record<string, unknown> = {}) =>
+		forkPlan({
+			fork_mode: "message",
+			after_start_keys: ["esc", "esc"],
+			...overrides,
+		});
+
+	test("waits for the idle child, then presses the engine's keys in the new pane only", async () => {
+		state.props = worker("from-message");
+		state.engine = message();
+		// A shell first, then the agent working, then idle.
+		state.childStates = [
+			child(null, ["/bin/sh", "-c", "x"]),
+			child("working"),
+			child("idle"),
+		];
+		await start();
+		expect(keysSent()).toEqual([
+			["keys", "t10", "esc"],
+			["keys", "t10", "esc"],
+		]);
+		expect(called("run").map((call) => call[1])).toEqual(["pane.split"]);
+		expect(
+			state.calls.some((c) => c[0] === "run" && c[1] === "terminal.send_key"),
+		).toBe(false);
+		expect(called("exec")[0].some((a) => a === "--mode=message")).toBe(true);
+		// Never the source's terminal.
+		expect(keysSent().some((k) => k[1] === "t9")).toBe(false);
+		expect(called("closeOverlay")).toEqual([["closeOverlay", "ov1"]]);
+		expect(called("openOverlay")).toEqual([]);
+	});
+
+	test("a Codex child is told by its arguments and gets Codex's keys", async () => {
+		state.props = worker("from-message");
+		const codex = ["codex", "--no-daemon", "fork", "THREAD"];
+		state.engine = message({
+			command: codex,
+			child_session_id: null,
+			argv: ["/bin/sh", "-c", "x", "/work", ...codex],
+			after_start_keys: ["ctrl+t", "esc"],
+		});
+		state.childStates = [
+			child("idle", ["codex", "--no-daemon", "fork", "OTHER"]),
+			child("idle", ["/opt/codex", ...codex.slice(1)]),
+		];
+		await start();
+		expect(keysSent()).toEqual([
+			["keys", "t10", "ctrl+t"],
+			["keys", "t10", "esc"],
+		]);
+	});
+
+	test("a done child counts as idle", async () => {
+		state.props = worker("from-message");
+		state.engine = message();
+		state.childStates = [child("done")];
+		await start();
+		expect(keysSent().length).toBe(2);
+	});
+
+	test("a child that is blocked gets no key and is left as it is", async () => {
+		state.props = worker("from-message");
+		state.engine = message();
+		state.childStates = [child("blocked")];
+		await start();
+		expect(keysSent()).toEqual([]);
+		expect(reason()).toContain("No key was sent");
+		expect(reason()).toContain("no approval was answered");
+		expect(called("run").map((c) => c[1])).toEqual(["pane.split"]); // nothing closed
+	});
+
+	test("a child that never becomes the planned program gets no key", async () => {
+		state.props = worker("from-message");
+		state.engine = message();
+		state.childStates = [
+			child("idle", ["claude", "--resume", "SOMETHING-ELSE"]),
+		];
+		await start();
+		expect(keysSent()).toEqual([]);
+		expect(reason()).toContain("within 45 seconds");
+		expect(clock).toBeGreaterThanOrEqual(45000);
+		expect(clock).toBeLessThan(46000);
+	});
+
+	test("a child that ended or cannot be read gets no key", async () => {
+		state.props = worker("from-message");
+		state.engine = message();
+		state.childStates = [{ ...child("idle"), state: "exited" }];
+		await start();
+		expect(keysSent()).toEqual([]);
+		expect(reason()).toContain("ended");
+		fresh();
+		state.panes = [{ pane: "p1", terminal: "t9" }];
+		state.childStates = [null];
+		await start();
+		expect(keysSent()).toEqual([]);
+	});
+
+	test("a source that changed after the split gets no key sent either", async () => {
+		state.props = worker("from-message");
+		state.engine = message();
+		state.childStates = [child("idle")];
+		// Reads of the source: the plan, the recheck, then the one before the keys.
+		state.terminals = [terminal(), terminal(), terminal("working")];
+		await start();
+		expect(keysSent()).toEqual([]);
+		expect(reason()).toContain("source pane changed during the fork");
+	});
+
+	test("a new pane that cannot be identified gets no key", async () => {
+		state.props = worker("from-message");
+		state.engine = message();
+		state.spawnPane = false;
+		await start();
+		expect(keysSent()).toEqual([]);
+		expect(reason()).toContain("could not be identified");
+		fresh();
+		state.spawnPane = true;
+		state.spawnTwo = true;
+		await start(); // two panes are new: also ambiguous
+		expect(keysSent()).toEqual([]);
+		expect(reason()).toContain("more than one new pane");
+	});
+
+	test("a failing key press is reported", async () => {
+		state.props = worker("from-message");
+		state.engine = message();
+		state.childStates = [child("idle")];
+		state.keysCode = 1;
+		await start();
+		expect(keysSent().length).toBe(1);
+		expect(reason()).toContain("Could not press esc");
+	});
+
+	test("a plan without picker keys, or a picker pane, starts nothing", async () => {
+		state.props = worker("from-message");
+		state.engine = message({ after_start_keys: [] });
+		await start();
+		expect(called("run")).toEqual([]);
+		fresh();
+		state.engine = message({ status: "awaiting_selection" });
+		await start();
+		expect(called("run")).toEqual([]);
+		expect(keysSent()).toEqual([]);
+	});
+
+	test("the harnesses the engine refuses create nothing", async () => {
+		state.props = worker("from-message");
+		state.engine = {
+			status: "refused",
+			reason: "The earlier-message picker supports Claude Code and Codex only",
+		};
+		await start();
+		expect(called("run")).toEqual([]);
+		expect(reason()).toContain("Claude Code and Codex only");
+	});
+
+	test("the tab destination is not used for the picker", async () => {
+		// The TUI plugin's from-message split is to the right; only a plain fork has a tab or down variant.
+		state.props = worker("from-message");
+		state.engine = message();
+		state.childStates = [child("idle")];
+		await start();
+		expect(called("run")[0]).toEqual([
+			"run",
+			"pane.split",
+			{
+				pane: "p1",
+				direction: "right",
+				argv: (state.engine as { argv: string[] }).argv,
+			},
+		]);
+	});
+});
+
+describe("chooser", () => {
+	test("offers the TUI plugin's five actions, Enter forks right", () => {
+		const { press, view } = chooser();
+		expect(view.at).toBe(0);
+		expect(called("focus").length).toBe(1);
+		expect(press("enter")).toBe(true);
+		expect(called("closeOverlay")).toEqual([["closeOverlay", "ov1"]]);
+		expect(called("openOverlay")).toEqual([
+			[
+				"openOverlay",
+				{
+					mod: "panel-fork",
+					props: { action: "fork", source: SOURCE },
+					kind: "window",
+					frame: "none",
+					width: 1,
+					height: 1,
+				},
+			],
+		]);
+		// Choosing only opens the worker: nothing is read, planned or started by the chooser.
+		expect(called("hc")).toEqual([]);
+		expect(called("exec")).toEqual([]);
+		expect(called("run")).toEqual([]);
+	});
+
+	test("the keys and numbers reach exactly the plugin's action ids", () => {
+		const plugin = readFileSync(
+			new URL("../herdr-plugin.toml", import.meta.url),
+			"utf8",
+		);
+		const ids = [...plugin.matchAll(/^id = "([a-z-]+)"$/gm)].map((m) => m[1]);
+		const reached: string[] = [];
+		for (const key of ["r", "d", "t", "o", "m", "1", "2", "3", "4", "5"]) {
+			fresh();
+			const { press } = chooser();
+			expect(press(key)).toBe(true);
+			const spec = called("openOverlay")[0][1] as { props: { action: string } };
+			reached.push(spec.props.action);
+		}
+		expect(reached.slice(0, 5)).toEqual([
+			"fork",
+			"fork-down",
+			"fork-tab",
+			"read-only",
+			"from-message",
+		]);
+		expect(reached.slice(5)).toEqual(reached.slice(0, 5));
+		expect([...reached.slice(0, 5)].sort()).toEqual([...ids].sort());
+	});
+
+	test("arrows and j/k move the selection and wrap, Enter takes the selected one", () => {
+		const { press, view } = chooser();
+		press("down");
+		press("j");
+		expect(view.at).toBe(2);
+		press("up");
+		press("k");
+		press("k");
+		expect(view.at).toBe(4); // wrapped from the top
+		press("enter");
+		expect(
+			(called("openOverlay")[0][1] as { props: { action: string } }).props
+				.action,
+		).toBe("from-message");
+	});
+
+	test("Esc closes without opening anything", () => {
+		const { press } = chooser();
+		expect(press("escape")).toBe(true);
+		expect(called("closeOverlay")).toEqual([["closeOverlay", "ov1"]]);
+		expect(called("openOverlay")).toEqual([]);
+	});
+
+	test("other keys and shortcuts with a modifier are left alone", () => {
+		const { press } = chooser();
+		expect(press("x")).toBe(false);
+		expect(press("r", { platform: true })).toBe(false);
+		expect(press("o", { control: true })).toBe(false);
+		expect(press("m", { alt: true })).toBe(false);
+		expect(state.calls.filter((c) => c[0] !== "focus")).toEqual([]);
+	});
+
+	test("with no pane focused it says so and starts nothing", () => {
+		state.focused = { pane: null, terminal: null };
+		const { press, view } = chooser();
+		press("enter");
+		expect(view.reason).toContain("Focus a Claude Code");
+		expect(called("openOverlay")).toEqual([]);
+		expect(called("closeOverlay")).toEqual([]);
+		expect(() => view.render()).not.toThrow();
+	});
+
+	test("the source is the pane that was focused when it opened, not a later one", () => {
+		const { press } = chooser();
+		state.focused = { pane: "p5", terminal: "t5", space: "s2" };
+		press("enter");
+		expect(
+			(called("openOverlay")[0][1] as { props: { source: unknown } }).props
+				.source,
+		).toEqual(SOURCE);
+	});
+
+	test("renders without throwing, and herdr-app check opens it without forking", () => {
+		const { view } = chooser();
+		expect(() => view.render()).not.toThrow();
+		fresh();
+		state.checking = true;
 		state.props = { overlay: "ov1" };
-		expect(() => view.render()).not.toThrow();
+		chooser();
+		expect(state.calls.filter((c) => c[0] !== "focus")).toEqual([]);
 	});
 });

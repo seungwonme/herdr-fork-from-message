@@ -3,7 +3,7 @@ from __future__ import annotations
 import io
 import json
 import os
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 import subprocess
 import sys
@@ -72,7 +72,7 @@ class ClaudeFixture:
         argv = argv or ["claude", "--allow-dangerously-skip-permissions", "--permission-mode", "bypassPermissions",
                         "--model", "opus", "--resume", STALE]
         state = options.pop("state", "idle")
-        return module.plan_fork(terminal(argv, state=state, cwd=str(self.cwd)), self.env, start_time=lambda pid: STARTED)
+        return module.plan_fork(terminal(argv, state=state, cwd=str(self.cwd)), self.env, start_time=lambda pid: STARTED, **options)
 
 
 class ClaudePlanTests(unittest.TestCase):
@@ -534,6 +534,66 @@ class ClaudePlanTests(unittest.TestCase):
     def test_project_folder_name_matches_claude(self):
         self.assertEqual(module.claude_project_dir("/home/a.b/c d/e"), "-home-a-b-c-d-e")
 
+    def test_a_normal_fork_asks_for_nothing_extra(self):
+        plan = ClaudeFixture(self).plan()
+        self.assertEqual((plan.fork_mode, plan.restrictions, plan.after_start_keys), ("fork", "", []))
+
+
+class ClaudeKindsOfForkTests(unittest.TestCase):
+    """The TUI plugin's `read-only` and `from-message` actions, for Claude Code."""
+
+    def test_read_only_uses_the_tui_restrictions_and_nothing_else_about_permissions(self):
+        fixture = ClaudeFixture(self)  # a bypass source: none of that may reach a read-only child
+        plan = fixture.plan(mode="read-only")
+        self.assertEqual(plan.status, "ready", plan.reason)
+        self.assertEqual(plan.fork_mode, "read-only")
+        self.assertEqual(plan.command[:4], ["claude", "--resume", SOURCE, "--fork-session"])
+        self.assertEqual(plan.command[plan.command.index("--tools") + 1], "Read,Grep,Glob")
+        self.assertEqual(plan.command.count("--permission-mode"), 1)
+        self.assertEqual(plan.command[plan.command.index("--permission-mode") + 1], "plan")
+        self.assertIn("--strict-mcp-config", plan.command)
+        self.assertEqual(plan.command[plan.command.index("--settings") + 1], '{"disableAllHooks":true}')
+        self.assertNotIn("--allow-dangerously-skip-permissions", plan.command)
+        self.assertNotIn("bypassPermissions", plan.command)
+        self.assertEqual(plan.command[-2:], ["--session-id", plan.child_session_id])
+        self.assertEqual(plan.argv[4:], plan.command)
+        self.assertIn("Read/Grep/Glob", plan.restrictions)
+        self.assertEqual(plan.after_start_keys, [])
+
+    def test_read_only_matches_the_tui_launch_exactly(self):
+        fixture = ClaudeFixture(self)
+        argv = ["claude", "--model", "opus", "--effort", "high", "--permission-mode", "bypassPermissions", "--name", "x"]
+        plan = fixture.plan(argv=argv, mode="read-only")
+        tui = module.fork_launch("claude", SOURCE, argv, {}, read_only=True, bridge=module.ROOT / "scripts/runtime_bridge.ts",
+                                 omp_overlay=module.ROOT / "scripts/read-only-omp.yml")
+        self.assertEqual(plan.command, [*tui.argv, "--session-id", plan.child_session_id])
+
+    def test_read_only_does_not_depend_on_a_readable_recorded_mode(self):
+        # A normal fork refuses an unknown recorded mode; the restrictions replace it entirely.
+        fixture = ClaudeFixture(self, modes=("somethingNew",))
+        self.assertEqual(fixture.plan().status, "refused")
+        self.assertEqual(fixture.plan(mode="read-only").status, "ready")
+
+    def test_read_only_still_needs_an_idle_source_with_a_saved_conversation(self):
+        fixture = ClaudeFixture(self)
+        self.assertEqual(fixture.plan(mode="read-only", state="working").status, "refused")
+        fixture.transcript.unlink()
+        self.assertIn("no saved messages", fixture.plan(mode="read-only").reason)
+
+    def test_from_message_is_the_normal_fork_plus_the_picker_keys(self):
+        fixture = ClaudeFixture(self)
+        normal, message = fixture.plan(), fixture.plan(mode="message")
+        self.assertEqual(message.status, "ready", message.reason)
+        self.assertEqual(message.fork_mode, "message")
+        self.assertEqual(message.command[:-1], normal.command[:-1])  # the child ID is the only difference
+        self.assertEqual(message.after_start_keys, ["esc", "esc"])
+        self.assertEqual(message.restrictions, "")
+        self.assertIn("--permission-mode", message.command)  # the normal fork's permission rules still apply
+
+    def test_an_unknown_kind_of_fork_is_refused(self):
+        plan = ClaudeFixture(self).plan(mode="delete")
+        self.assertEqual((plan.status, plan.argv), ("refused", []))
+
 
 def turn(approval="never", sandbox="danger-full-access"):
     return {"type": "turn_context", "payload": {"approval_policy": approval, "sandbox_policy": {"type": sandbox}}}
@@ -559,12 +619,12 @@ def codex_files(test: unittest.TestCase, *threads, subagents=(), home=None, lock
 
 
 class CodexPlanTests(unittest.TestCase):
-    def plan(self, paths, home, argv=None, state="idle", env=None, list_paths=None):
+    def plan(self, paths, home, argv=None, state="idle", env=None, list_paths=None, **options):
         cwd = tempfile.mkdtemp()
         self.addCleanup(lambda: Path(cwd).rmdir())
         argv = argv or ["codex", "--no-daemon", "resume", STALE]
         return module.plan_fork(terminal(argv, state=state, app="codex", cwd=cwd), env or {"CODEX_HOME": home},
-                                list_paths=list_paths or (lambda pid: paths))
+                                list_paths=list_paths or (lambda pid: paths), **options)
 
     def test_forks_the_one_held_thread_not_the_launch_argument(self):
         home, paths = codex_files(self, THREAD)
@@ -753,6 +813,98 @@ class CodexPlanTests(unittest.TestCase):
         self.assertEqual(plan.status, "refused")
 
 
+SERVERS = [("docs", "stdio"), ("web", "streamable_http")]
+
+
+class CodexKindsOfForkTests(unittest.TestCase):
+    """The TUI plugin's `read-only` and `from-message` actions, for Codex."""
+    plan = CodexPlanTests.plan
+
+    def test_a_normal_fork_never_asks_for_the_mcp_list(self):
+        def fail(argv):
+            raise AssertionError("only a read-only fork needs the MCP servers")
+        home, paths = codex_files(self, THREAD)
+        for mode in ("fork", "message"):
+            plan = self.plan(paths, home, mode=mode, codex_mcp=fail)
+            self.assertEqual(plan.status, "ready", plan.reason)
+            self.assertEqual((plan.restrictions, plan.fork_mode), ("", mode))
+
+    def test_read_only_matches_the_tui_launch_and_disables_every_mcp_server(self):
+        home, paths = codex_files(self, THREAD)
+        argv = ["codex", "--no-daemon", "--model", "m1", "--profile", "work", "--sandbox", "danger-full-access",
+                "--dangerously-bypass-approvals-and-sandbox", "resume", STALE]
+        asked = []
+        plan = self.plan(paths, home, argv=argv, mode="read-only", codex_mcp=lambda a: asked.append(list(a)) or SERVERS)
+        self.assertEqual(plan.status, "ready", plan.reason)
+        self.assertEqual(len(asked), 1)  # asked once, with the source's launch options
+        self.assertEqual(asked[0][asked[0].index("--profile") + 1], "work")
+        tui = module.fork_launch("codex", THREAD, ["codex", "--model", "m1", "--profile", "work"], {}, read_only=True,
+                                 bridge=module.ROOT / "scripts/runtime_bridge.ts", omp_overlay=module.ROOT / "scripts/read-only-omp.yml",
+                                 mcp_servers=SERVERS)
+        self.assertEqual(plan.command, ["codex", "--no-daemon", *tui.argv[1:]])
+        self.assertEqual(plan.command[:4], ["codex", "--no-daemon", "fork", THREAD])
+        self.assertEqual(plan.command[plan.command.index("--sandbox") + 1], "read-only")
+        self.assertEqual(plan.command[plan.command.index("--ask-for-approval") + 1], "never")
+        self.assertEqual(plan.command.count("--sandbox"), 1)
+        self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", plan.command)
+        self.assertNotIn("danger-full-access", plan.command)
+        self.assertIn('mcp_servers.docs={command="false",enabled=false}', plan.command)
+        self.assertIn('mcp_servers.web={url="http://127.0.0.1:1/disabled",enabled=false}', plan.command)
+        self.assertIn("features.shell_tool=false", plan.command)
+        self.assertEqual(plan.argv[4:], plan.command)
+        self.assertEqual((plan.fork_mode, plan.after_start_keys), ("read-only", []))
+        self.assertIn("read-only sandbox", plan.restrictions)
+
+    def test_read_only_does_not_depend_on_the_recorded_policy(self):
+        home, paths = codex_files(self, THREAD, turns=(turn("somethingNew", "other"),))
+        self.assertEqual(self.plan(paths, home).status, "refused")
+        self.assertEqual(self.plan(paths, home, mode="read-only", codex_mcp=lambda a: []).status, "ready")
+
+    def test_a_read_only_fork_that_cannot_list_the_mcp_servers_is_refused(self):
+        home, paths = codex_files(self, THREAD)
+
+        def fail(argv):
+            raise module.Refused("Cannot enumerate the configured Codex MCP servers. Nothing was started")
+        plan = self.plan(paths, home, mode="read-only", codex_mcp=fail)
+        self.assertEqual((plan.status, plan.argv, plan.command), ("refused", [], []))
+
+    def test_an_unnameable_mcp_server_refuses_the_read_only_fork(self):
+        home, paths = codex_files(self, THREAD)
+        plan = self.plan(paths, home, mode="read-only", codex_mcp=lambda a: [("my.server", "stdio")])
+        self.assertEqual((plan.status, plan.argv), ("refused", []))
+        self.assertIn("punctuation", plan.reason)
+
+    def test_the_mcp_query_uses_the_profile_and_refuses_when_it_fails(self):
+        done = subprocess.CompletedProcess([], 0, stdout=json.dumps([{"name": "docs", "transport": {"type": "stdio"}}, {"junk": 1}]))
+        with patch.object(module.subprocess, "run", return_value=done) as run:
+            servers = module.codex_mcp_servers(["codex", "--no-daemon", "--model", "m1", "-p", "work", "--search", "a prompt"])
+        self.assertEqual(servers, [("docs", "stdio")])
+        self.assertEqual(run.call_args.args[0], ["codex", "-p", "work", "mcp", "list", "--json"])
+        for failure in (OSError("no codex"), subprocess.CalledProcessError(1, "codex"), subprocess.TimeoutExpired("codex", 15)):
+            with patch.object(module.subprocess, "run", side_effect=failure):
+                with self.assertRaises(module.Refused):
+                    module.codex_mcp_servers(["codex"])
+        for output in ("not json", "{}", '[{"name": "x"}]'):
+            with patch.object(module.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=output)):
+                with self.assertRaises(module.Refused):
+                    module.codex_mcp_servers(["codex"])
+
+    def test_from_message_is_the_normal_fork_plus_the_picker_keys(self):
+        home, paths = codex_files(self, THREAD)
+        normal, message = self.plan(paths, home), self.plan(paths, home, mode="message")
+        self.assertEqual(message.status, "ready", message.reason)
+        self.assertEqual(message.command, normal.command)
+        self.assertEqual((message.fork_mode, message.after_start_keys), ("message", ["ctrl+t", "esc"]))
+
+    def test_the_native_picker_is_never_opened_for_the_other_kinds(self):
+        for mode in ("read-only", "message"):
+            with self.subTest(mode=mode):
+                plan = self.plan([], "/unused", argv=["codex", "--no-daemon"], mode=mode, codex_mcp=lambda a: [])
+                self.assertEqual((plan.status, plan.argv, plan.command), ("refused", [], []))
+                self.assertIn("Use the plain fork", plan.reason)
+        self.assertEqual(self.plan([], "/unused", argv=["codex"]).status, "awaiting_selection")
+
+
 class RefusalTests(unittest.TestCase):
     def plan(self, raw):
         return module.plan_fork(raw, {}, start_time=lambda pid: STARTED, list_paths=lambda pid: [])
@@ -866,6 +1018,19 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(plan["status"], "refused")
         self.assertEqual(plan["argv"], [])
+
+    def test_the_plan_always_names_its_kind_and_extras(self):
+        _, plan = self.run_main("plan", "--snapshot-json", json.dumps(terminal(["/bin/zsh"], app=None)))
+        self.assertEqual((plan["fork_mode"], plan["restrictions"], plan["after_start_keys"]), ("fork", "", []))
+
+    def test_mode_selects_the_kind_and_unknown_kinds_are_rejected(self):
+        raw = json.dumps(terminal(["claude"], app="claude-code"))
+        for mode in module.FORK_MODES:
+            code, plan = self.run_main("plan", "--snapshot-json", raw, "--mode", mode)
+            self.assertEqual(code, 0)
+            self.assertEqual(plan["status"], "refused")  # no Claude session files: refused, but the kind is parsed
+        with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+            module.main(["plan", "--snapshot-json", raw, "--mode", "write"])
 
     def test_unparseable_input_is_a_refusal_not_a_crash(self):
         code, plan = self.run_main("plan", "--snapshot-json", "{nope")

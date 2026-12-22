@@ -35,7 +35,7 @@ import time
 from typing import Any, Callable, Mapping, Sequence
 import uuid
 
-from agent_contracts import AGENTS, OMITTED_VALUE_FLAGS, UNAVAILABLE, VALUE_FLAGS, ContractError, fork_launch
+from agent_contracts import AGENTS, OMITTED_VALUE_FLAGS, UNAVAILABLE, VALUE_FLAGS, ContractError, fork_launch, safe_launch_flags
 from harness_identity import ForegroundNotReady, entrypoint_argv, select_process
 from herdr_app_base import (LSOF, Refused, canonical_uuid, lsof_executable, lsof_paths, parse_start, process_start_utc,
                             require_directory)
@@ -47,6 +47,15 @@ APP_AGENTS = ("claude", "codex", *others.HARNESSES)
 # What the app reports in `status.app`. It is only a hint; the foreground process decides.
 REPORTED_AGENT = {"claude-code": "claude", "claude": "claude", "codex": "codex", "grok": "grok", "antigravity": "agy"}
 IDLE_STATES = ("idle", "done")
+# The kinds of fork, as the TUI plugin's actions name them: `fork` (and `fork-down`, `fork-tab`: the destination is the
+# mod's), `read-only` and `from-message`. The TUI plugin supports read-only for Claude, Codex and OMP and the earlier-message
+# picker for Claude and Codex; the app has no OMP, so both are Claude and Codex here.
+FORK_MODES = ("fork", "read-only", "message")
+READ_ONLY_AGENTS = ("claude", "codex")
+MESSAGE_AGENTS = ("claude", "codex")
+# The keys the TUI plugin presses in the new pane once it is idle to open the agent's own earlier-message picker
+# (`ForkWorkflow._picker`): Claude's rewind menu, Codex's transcript overlay in backtrack mode.
+PICKER_KEYS = {"claude": ["esc", "esc"], "codex": ["ctrl+t", "esc"]}
 UUID_RE = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 LOCK_RE = re.compile(rf"^(?P<home>/.+)/thread-writer-locks/(?P<id>{UUID_RE})\.lock$")
 ROLLOUT_RE = re.compile(
@@ -67,6 +76,9 @@ class Plan:
     source: dict[str, Any] = field(default_factory=dict)
     note: str = ""
     mode: str | None = None  # what the plan read from the screen: Grok's and Antigravity's mode, or Cursor's `idle`
+    fork_mode: str = "fork"  # the kind of fork this plan is for (FORK_MODES); the caller checks it came back as asked
+    restrictions: str = ""  # what a read-only fork is limited to
+    after_start_keys: list[str] = field(default_factory=list)  # keys for the new pane once idle (earlier-message picker)
 
 
 def refused(reason: str, **extra: Any) -> Plan:
@@ -131,6 +143,18 @@ def require_supported(product: str) -> None:
     raise Refused(
         f"{AGENTS.get(product, product)} cannot be forked from the Herdr app: its fork needs a trusted session ID "
         "that only the Herdr TUI integration or the plugin's owner bridge reports. Nothing was started")
+
+
+def require_mode(mode: str, agent: str) -> None:
+    """Refuse a kind of fork the harness does not support, before anything is planned, copied or branched."""
+    if mode not in FORK_MODES:
+        raise Refused(f"Unknown fork mode: {mode[:40]}")
+    if mode == "read-only" and agent not in READ_ONLY_AGENTS:
+        raise Refused(f"Read-only fork is not supported for {AGENTS.get(agent, agent)}: native guard support has not been verified "
+                      "(the Herdr TUI plugin refuses it too). Nothing was started")
+    if mode == "message" and agent not in MESSAGE_AGENTS:
+        raise Refused(f"The earlier-message picker supports Claude Code and Codex only, not {AGENTS.get(agent, agent)} "
+                      "(the Herdr TUI plugin refuses it too). Nothing was started")
 
 
 def require_idle(state: Any) -> None:
@@ -447,27 +471,33 @@ def read_claude_session(config: Path, pid: int, start_time: Callable[[int], str]
     return record
 
 
-def plan_claude(process: Mapping[str, Any], env: Mapping[str, str], start_time: Callable[[int], str]) -> tuple[str, str, str, list[str], str]:
+def plan_claude(process: Mapping[str, Any], env: Mapping[str, str], start_time: Callable[[int], str], *,
+                read_only: bool = False) -> tuple[str, str, str, list[str], str, str]:
+    """Return (source id, child id, cwd, command, note, restrictions)."""
     config = claude_config_dir(env)
     session = read_claude_session(config, process["pid"], start_time)
     session_id, cwd = session["sessionId"], session["cwd"]
     transcript = config / "projects" / claude_project_dir(cwd) / f"{session_id}.jsonl"
     if not transcript.is_file():
         raise Refused("This Claude conversation has no saved messages yet, so there is nothing to fork")
-    launch = fork_launch("claude", session_id, entrypoint_argv(dict(process)), {}, read_only=False,
+    launch = fork_launch("claude", session_id, entrypoint_argv(dict(process)), {}, read_only=read_only,
                          bridge=ROOT / "scripts/runtime_bridge.ts", omp_overlay=ROOT / "scripts/read-only-omp.yml")
     child_id = str(uuid.uuid4())
     argv = entrypoint_argv(dict(process))
-    # read_claude_session verified procStart against ps, so it parses.
-    recorded, written, disagreement = claude_recorded_mode(transcript, parse_start(session["procStart"]))
-    origin = "recorded" if written or recorded is None else "unknown" if written is None else "restarted"
-    flags, note = claude_permission_flags(argv, recorded if origin == "recorded" else None, origin=origin, disagreement=disagreement)
+    if read_only:
+        # The restrictions are the whole permission set: no recorded mode is read or copied, so nothing can widen them.
+        flags, note = claude_permission_flags(argv, None, read_only=True)
+    else:
+        # read_claude_session verified procStart against ps, so it parses.
+        recorded, written, disagreement = claude_recorded_mode(transcript, parse_start(session["procStart"]))
+        origin = "recorded" if written or recorded is None else "unknown" if written is None else "restarted"
+        flags, note = claude_permission_flags(argv, recorded if origin == "recorded" else None, origin=origin, disagreement=disagreement)
     command = [*launch.argv, *flags, "--session-id", child_id]
     # The session file is the only identity source: confirm it did not change while planning.
     again = read_claude_session(config, process["pid"], start_time)
     if again["sessionId"] != session_id or again["cwd"] != cwd:
         raise Refused("The Claude conversation changed while planning the fork")
-    return session_id, child_id, cwd, command, note
+    return session_id, child_id, cwd, command, note, launch.restrictions if read_only else ""
 
 
 # --- Codex -----------------------------------------------------------------
@@ -537,8 +567,30 @@ def codex_options(process: Mapping[str, Any]) -> list[str]:
     return [item for item in argv[1:] if item != "--no-daemon"]
 
 
-def plan_codex(process: Mapping[str, Any], env: Mapping[str, str], list_paths: Callable[[int], list[str]]) -> tuple[str | None, str, list[str], bool, str]:
-    """Return (source id, cwd, command, picker, note). The app starts Codex with --no-daemon, so the fork does too."""
+def codex_mcp_servers(argv: Sequence[str]) -> list[tuple[str, str]]:
+    """The MCP servers Codex would load for these launch options, as (name, transport): a read-only fork disables each one.
+
+    The same query as the TUI plugin (`ForkWorkflow._codex_mcp`); the profile is the one launch option that changes the list."""
+    try:
+        flags = safe_launch_flags("codex", argv)
+        profile = [part for index in range(0, len(flags), 2) if flags[index] in ("--profile", "-p") for part in flags[index:index + 2]]
+        result = subprocess.run(["codex", *profile, "mcp", "list", "--json"], capture_output=True, text=True, check=True, timeout=15)
+        entries = json.loads(result.stdout)
+        if not isinstance(entries, list):
+            raise ValueError("expected an MCP list")
+        return [(entry["name"], entry["transport"]["type"]) for entry in entries if isinstance(entry, dict) and isinstance(entry.get("name"), str)]
+    except (OSError, ValueError, KeyError, TypeError, ContractError, subprocess.SubprocessError):
+        raise Refused("Cannot enumerate the configured Codex MCP servers, so a read-only fork cannot disable them. Nothing was started") from None
+
+
+def plan_codex(process: Mapping[str, Any], env: Mapping[str, str], list_paths: Callable[[int], list[str]], *,
+               read_only: bool = False, picker_allowed: bool = True,
+               mcp_servers: Callable[[Sequence[str]], list[tuple[str, str]]] = codex_mcp_servers,
+               ) -> tuple[str | None, str, list[str], bool, str, str]:
+    """Return (source id, cwd, command, picker, note, restrictions). The app starts Codex with --no-daemon, so the fork does too.
+
+    `picker_allowed` is false for the kinds of fork that need a proven source thread: Codex's own picker would start the child
+    with its native permissions and without the restrictions or the earlier-message keys."""
     cwd = require_directory(process.get("cwd"), "The Codex working directory")
     paths = list_paths(process["pid"])
     thread, held = live_codex_thread(paths, env)
@@ -549,17 +601,25 @@ def plan_codex(process: Mapping[str, Any], env: Mapping[str, str], list_paths: C
                               "is live cannot be proven. Nothing was started")
             raise Refused("No Codex conversation is held by this process (a shared Codex daemon owns it), so its live "
                           "conversation cannot be proven. Nothing was started")
+        if not picker_allowed:
+            raise Refused("No live Codex conversation was proven for this pane, and Codex's own fork picker would start the fork "
+                          "without the read-only restrictions or the message picker. Use the plain fork. Nothing was started")
         # A plain codex has no launch arguments to lose: the native picker lets the person choose.
-        return None, cwd, ["codex", "--no-daemon", "fork"], True, "no live Codex conversation was proven; choose the source in Codex's fork picker"
-    launch = fork_launch("codex", thread, entrypoint_argv(dict(process)), {}, read_only=False,
+        return None, cwd, ["codex", "--no-daemon", "fork"], True, "no live Codex conversation was proven; choose the source in Codex's fork picker", ""
+    argv = entrypoint_argv(dict(process))
+    servers = mcp_servers(argv) if read_only else []
+    launch = fork_launch("codex", thread, argv, {}, read_only=read_only, mcp_servers=servers,
                          bridge=ROOT / "scripts/runtime_bridge.ts", omp_overlay=ROOT / "scripts/read-only-omp.yml")
-    rollout = held_codex_threads(paths)[1][thread]
-    flags, note = codex_permission_flags(entrypoint_argv(dict(process)), codex_recorded_policy(rollout))
+    if read_only:
+        flags, note = codex_permission_flags(argv, None, read_only=True)
+    else:
+        rollout = held_codex_threads(paths)[1][thread]
+        flags, note = codex_permission_flags(argv, codex_recorded_policy(rollout))
     command = ["codex", "--no-daemon", *launch.argv[1:], *flags]
     # The held files are the only identity source: confirm them again after building the command.
     if live_codex_thread(list_paths(process["pid"]), env)[0] != thread:
         raise Refused("The Codex conversation changed while planning the fork")
-    return thread, cwd, command, False, note
+    return thread, cwd, command, False, note, launch.restrictions if read_only else ""
 
 
 # --- Entry points ----------------------------------------------------------
@@ -572,9 +632,13 @@ def plan_fork(raw: Any, env: Mapping[str, str] | None = None, *,
               now: Callable[[], float] = time.time,
               cursor_copy: Callable[..., str] = others.cursor_fork,
               agy_branch: Callable[..., str] = others.agy_fork,
-              screen: str | None = None) -> Plan:
+              screen: str | None = None,
+              mode: str = "fork",
+              codex_mcp: Callable[[Sequence[str]], list[tuple[str, str]]] = codex_mcp_servers) -> Plan:
     """Plan the fork of one terminal. Cursor and Antigravity forks need a copy made first: without `commit` that copy is
-    not made and the plan is `commit_required`; with it the copy exists and the plan is `ready`."""
+    not made and the plan is `commit_required`; with it the copy exists and the plan is `ready`.
+
+    `mode` is the kind of fork (FORK_MODES). A kind the harness does not support is refused before any copy or branch is made."""
     environment = os.environ if env is None else env
     source: dict[str, Any] = {}
     agent: str | None = None
@@ -583,16 +647,20 @@ def plan_fork(raw: Any, env: Mapping[str, str] | None = None, *,
         source = source_summary(address, process, status.get("state"))
         agent = identify(process, status, executable_of)
         require_supported(agent)
+        require_mode(mode, agent)
         state = status.get("state")
         if not (agent == "cursor" and state is None):  # Cursor reports nothing; its planner checks the chat's files
             require_idle(state)
+        keys = PICKER_KEYS[agent] if mode == "message" else []
         if agent == "claude":
-            source_id, child_id, cwd, command, note = plan_claude(process, environment, start_time)
-            return Plan("ready", agent, launch_in(cwd, command), command, cwd, None, source_id, child_id, source, note)
+            source_id, child_id, cwd, command, note, restrictions = plan_claude(process, environment, start_time, read_only=mode == "read-only")
+            return Plan("ready", agent, launch_in(cwd, command), command, cwd, None, source_id, child_id, source, note,
+                        fork_mode=mode, restrictions=restrictions, after_start_keys=keys)
         if agent == "codex":
-            source_id, cwd, command, picker, note = plan_codex(process, environment, list_paths)
+            source_id, cwd, command, picker, note, restrictions = plan_codex(
+                process, environment, list_paths, read_only=mode == "read-only", picker_allowed=mode == "fork", mcp_servers=codex_mcp)
             return Plan("awaiting_selection" if picker else "ready", agent, launch_in(cwd, command), command, cwd, None,
-                        source_id, None, source, note)
+                        source_id, None, source, note, fork_mode=mode, restrictions=restrictions, after_start_keys=keys)
         if agent == "grok":
             planned = others.plan_grok(process, list_paths, start_time, executable_of(process["pid"]), environment, screen)
         elif agent == "cursor":
@@ -637,6 +705,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("command", choices=("plan",))
     parser.add_argument("--screen", default=None,
                         help="the text of the source terminal's screen (`hc read`); Grok and Antigravity modes are read from it")
+    parser.add_argument("--mode", choices=FORK_MODES, default="fork",
+                        help="fork (default), read-only (Claude Code and Codex) or message (Claude Code and Codex: the new pane "
+                             "also gets keys that open the earlier-message picker)")
     parser.add_argument("--commit", action="store_true",
                         help="make the copy a Cursor or Antigravity fork needs (without it nothing is written)")
     group = parser.add_mutually_exclusive_group(required=True)
@@ -651,7 +722,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             screen = args.screen
             if screen is None and args.terminal:
                 screen = fetch_screen(args.terminal, os.environ)
-            plan = plan_fork(raw, commit=args.commit, screen=screen)
+            plan = plan_fork(raw, commit=args.commit, screen=screen, mode=args.mode)
         except Refused as exc:
             plan = refused(str(exc))
         except ValueError:
