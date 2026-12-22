@@ -115,6 +115,9 @@ mock.module("herdr", () => ({
 const { default: PanelFork } = await import(
 	"../herdr-app/mods/panel-fork/main.js"
 );
+const { default: PanelForkNow } = await import(
+	"../herdr-app/mods/panel-fork-now/main.js"
+);
 
 const terminal = (stateName = "idle", pid = 7): Terminal => ({
 	address: "t9",
@@ -1042,5 +1045,131 @@ describe("chooser", () => {
 		state.props = { overlay: "ov1" };
 		chooser();
 		expect(state.calls.filter((c) => c[0] !== "focus")).toEqual([]);
+	});
+});
+
+describe("panel-fork-now (the instant key)", () => {
+	const open = async () => {
+		state.props = { overlay: "ov9" };
+		const spawned = { task: Promise.resolve() as Promise<unknown> };
+		const view = new (PanelForkNow as new () => ChooserView)();
+		view.init({}, context(spawned));
+		await spawned.task;
+	};
+	const worker = () =>
+		called("openOverlay")[0][1] as {
+			props: { action?: string; source?: unknown; reason?: string };
+			kind: string;
+			width: number;
+		};
+
+	test("opens panel-fork's worker for a plain fork and closes itself, with no chooser", async () => {
+		await open();
+		expect(called("openOverlay")).toEqual([
+			[
+				"openOverlay",
+				{
+					mod: "panel-fork",
+					props: { action: "fork", source: SOURCE },
+					kind: "window",
+					frame: "none",
+					width: 1,
+					height: 1,
+				},
+			],
+		]);
+		expect(called("closeOverlay")).toEqual([["closeOverlay", "ov9"]]);
+		// It reads and runs nothing itself, and takes no keyboard.
+		expect(called("hc")).toEqual([]);
+		expect(called("exec")).toEqual([]);
+		expect(called("run")).toEqual([]);
+		expect(called("focus")).toEqual([]);
+	});
+
+	test("its worker forks right exactly as the key did before the chooser existed", async () => {
+		await open();
+		const opened = worker().props;
+		state.calls = [];
+		state.props = { overlay: "ov10", ...opened };
+		await start();
+		expect(called("run")).toEqual([
+			[
+				"run",
+				"pane.split",
+				{
+					pane: "p1",
+					direction: "right",
+					argv: (state.engine as { argv: string[] }).argv,
+				},
+			],
+		]);
+		expect(called("closeOverlay")).toEqual([["closeOverlay", "ov10"]]);
+		expect(called("openOverlay")).toEqual([]);
+		expect(called("exec")[0].some((a) => a === "--mode=fork")).toBe(true);
+	});
+
+	test("with nothing focused it opens the panel-fork reason dialog and starts nothing", async () => {
+		state.focused = { pane: null, terminal: null };
+		await open();
+		expect(worker().kind).toBe("dialog");
+		expect(worker().props.reason).toContain("Focus a Claude Code");
+		expect(worker().props.action).toBeUndefined();
+		expect(called("hc")).toEqual([]);
+		expect(called("run")).toEqual([]);
+	});
+
+	test("herdr-app check never forks", async () => {
+		state.checking = true;
+		await open();
+		expect(state.calls).toEqual([]);
+	});
+
+	test("renders without throwing", () => {
+		const view = new (PanelForkNow as new () => ChooserView)();
+		expect(() => view.render()).not.toThrow();
+	});
+});
+
+describe("keys", () => {
+	const bindings = () => {
+		const readme = readFileSync(
+			new URL("../README.md", import.meta.url),
+			"utf8",
+		);
+		const block = readme.match(/```json\n(\{ "global": \{[^`]*?\} \})\n```/);
+		expect(block).not.toBeNull();
+		return JSON.parse((block as RegExpMatchArray)[1]).global as Record<
+			string,
+			string
+		>;
+	};
+
+	test("the README binds the instant fork to cmd-alt-f and the chooser to cmd-alt-shift-f", () => {
+		expect(bindings()).toEqual({
+			"cmd-alt-f": "mod.open:panel-fork-now",
+			"cmd-alt-shift-f": "mod.open:panel-fork",
+		});
+	});
+
+	test("every bound mod is shipped, and the installer copies both and prints the same lines", () => {
+		for (const action of Object.values(bindings())) {
+			const dir = action.replace("mod.open:", "");
+			expect(
+				readFileSync(
+					new URL(`../herdr-app/mods/${dir}/mod.json`, import.meta.url),
+					"utf8",
+				),
+			).toContain("panel");
+		}
+		const install = readFileSync(
+			new URL("../herdr-app/install.sh", import.meta.url),
+			"utf8",
+		);
+		expect(install).toContain("mods/panel-fork-now/$file");
+		expect(install).toContain('\\"cmd-alt-f\\": \\"mod.open:panel-fork-now\\"');
+		expect(install).toContain(
+			'\\"cmd-alt-shift-f\\": \\"mod.open:panel-fork\\"',
+		);
+		expect(install).not.toMatch(/>\s*"?\$app_home\/keys\.json/);
 	});
 });

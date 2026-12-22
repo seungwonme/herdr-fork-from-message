@@ -102,15 +102,15 @@ python3 scripts/fork_from_message.py --session default --pane <pane-id> --no-foc
 The desktop app (`herdr-app`, terminals hosted by herdr-core `hc`) has no plugin
 API and none of the `HERDR_*` context the TUI plugin relies on. The `panel-fork` mod
 in `herdr-app/mods/panel-fork/` does the same job there: with a Claude Code, Codex, Grok,
-Cursor Agent or Antigravity pane focused, `Cmd+Option+F` opens a small chooser with the TUI plugin's five actions
-(next section). Enter takes the first one, a fork in a new pane to the right in the source session's folder, so
-the old one-key fork is now two keys. A dialog appears when a fork is refused, and it states the reason.
+Cursor Agent or Antigravity pane focused, `Cmd+Option+F` forks that conversation at once into a new pane to the right, in the
+source session's folder, as it always did. `Cmd+Option+Shift+F` opens a small chooser with the TUI plugin's five actions (next
+section). A dialog appears when a fork is refused, and it states the reason.
 
 ### Actions in the app
 
 | Chooser row (keys) | TUI action | What it does in the app |
 | --- | --- | --- |
-| Fork right (`R`, `1`, Enter) | `fork` | `pane.split` to the right. Unchanged from before the chooser |
+| Fork right (`R`, `1`, Enter) | `fork` | `pane.split` to the right: what `Cmd+Option+F` does without the chooser |
 | Fork down (`D`, `2`) | `fork-down` | The same fork, `pane.split` below |
 | Fork into a new tab (`T`, `3`) | `fork-tab` | The same fork in a new tab of the source's space (`tab.new`) |
 | Fork read-only (`O`, `4`) | `read-only` | Claude Code and Codex only: the TUI plugin's read-only launch (see below), to the right, in a pane titled `Panel Fork (read-only)` |
@@ -259,13 +259,15 @@ is refused. Prompts, credentials, `--resume`/`--continue`/`--session-id` values 
 never copied, and an option's value is never read as a flag. A read-only fork does not inherit any of this (see
 "Actions in the app"). The TUI plugin's `safe_launch_flags` contract is unchanged.
 
-Why the key opens an overlay. `mod.open:panel-fork` opens the mod as a dialog (`mod.json`), which is the chooser.
-That works with the stock `cmd-alt-f` binding and needs no layout change or docked copy. A `<mod>.<command>` binding
-would need a shown copy listening on `nextCommand()` in every layout. Choosing a row closes the chooser and opens
-the same mod as an invisible 1x1 `window` overlay that does the work (Herdr's `herdr-app check` reports that a reload strands a mod's pending timers and async calls; closing the chooser
-with Esc is assumed to do the same, so the work does not live in it). That worker stays open until the fork has started,
-or, for from-message, until the keys were pressed or given up on; a refusal opens the reason as a dialog. The chooser
-reads the focused pane when it opens and the worker stops if the focus has moved by the time the fork is planned.
+Why the keys open overlays. `mod.open:<mod>` opens a mod as the overlay its `mod.json` describes, and takes no props, so two keys that
+behave differently are two mods: `panel-fork-now` (an invisible 1x1 window that reads the focus, opens `panel-fork`'s worker for the plain
+fork and closes itself) and `panel-fork` (a dialog, the chooser). That works with plain key bindings and needs no layout change or docked
+copy. A `<mod>.<command>` binding would need a shown copy listening on `nextCommand()` in every layout. Choosing a chooser row closes the chooser
+and opens `panel-fork` again as an invisible 1x1 `window` overlay that does the work (`herdr-app check` reports that a reload strands a mod's
+pending timers and async calls; closing the chooser with Esc is assumed to do the same, so the work does not live in it). That worker stays
+open until the fork has started, or, for from-message, until the keys were pressed or given up on; a refusal opens the reason as a dialog.
+The focus is read when the key is pressed (`panel-fork-now`) or the chooser opens, and the worker stops if the focus has moved by the time
+the fork is planned.
 
 ### Install
 
@@ -280,19 +282,19 @@ git clone https://github.com/seungwonme/herdr-fork-from-message.git ~/.agents/pl
 herdr-app check ~/.config/herdr-app/mods/panel-fork
 ```
 
-The script copies `main.js` and `mod.json` into `~/.config/herdr-app/mods/panel-fork/`
+The script copies `main.js` and `mod.json` of both mods into `~/.config/herdr-app/mods/panel-fork/` and `.../panel-fork-now/`
 (`HERDR_APP_HOME` selects another home). The mod looks for the engine at
 `~/.agents/plugins/herdr-fork-from-message/scripts/herdr_app_fork.py`; when you install from a
 checkout elsewhere the script writes that checkout's engine path to
 `mods/panel-fork/engine-path`. Rerun the script after changing `herdr-app/mods/`.
-Engine changes apply immediately. The script never edits `keys.json`; bind a key yourself:
+Engine changes apply immediately. The script never edits `keys.json`; it prints these lines, and you bind them yourself:
 
 ```json
-{ "global": { "cmd-alt-f": "mod.open:panel-fork" } }
+{ "global": { "cmd-alt-f": "mod.open:panel-fork-now", "cmd-alt-shift-f": "mod.open:panel-fork" } }
 ```
 
-The mod also adds a command palette entry. To remove it, delete
-`~/.config/herdr-app/mods/panel-fork` and the key binding.
+An older `"cmd-alt-f": "mod.open:panel-fork"` line now opens the chooser: change it to `mod.open:panel-fork-now` to keep the instant fork on that key.
+Both mods also add a command palette entry. To remove them, delete `~/.config/herdr-app/mods/panel-fork` and `.../panel-fork-now` and the key bindings.
 
 ### Limits
 

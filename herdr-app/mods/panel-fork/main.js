@@ -1,8 +1,9 @@
 // Panel Fork for the Herdr desktop app.
 //
-// `mod.open:panel-fork` (Cmd+Option+F in keys.json) opens a small chooser over the focused Claude Code, Codex,
+// `mod.open:panel-fork` (Cmd+Option+Shift+F in keys.json) opens a small chooser over the focused Claude Code, Codex,
 // Grok, Cursor Agent or Antigravity pane: fork right (the default, Enter), fork down, fork into a new tab,
-// fork read-only, or fork from an earlier message. The TUI plugin has the same five actions.
+// fork read-only, or fork from an earlier message. The TUI plugin has the same five actions. Cmd+Option+F forks right at
+// once, with no chooser: that is the small `panel-fork-now` mod, which opens this mod's worker below.
 //
 // Choosing closes the chooser and opens this mod again as an invisible 1x1 window overlay (`props.action`) that
 // does the work and closes itself, so a chooser that Esc closes can never strand a half-made fork. Only a

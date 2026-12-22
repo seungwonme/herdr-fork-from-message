@@ -13,7 +13,7 @@ for path in (*Path("scripts").glob("*.py"), *Path("tests").glob("*.py")):
 PY
 
 bun test tests/runtime_bridge.test.ts tests/herdr_app_mod.test.ts
-biome check scripts/runtime_bridge.ts tests/runtime_bridge.test.ts tests/herdr_app_mod.test.ts herdr-app/mods/panel-fork/main.js
+biome check scripts/runtime_bridge.ts tests/runtime_bridge.test.ts tests/herdr_app_mod.test.ts herdr-app/mods/panel-fork/main.js herdr-app/mods/panel-fork-now/main.js
 
 if command -v herdr-app >/dev/null 2>&1; then
     # Check a copy under a scratch app home: the check writes type files next to the mod
@@ -21,7 +21,9 @@ if command -v herdr-app >/dev/null 2>&1; then
     app_home=$(mktemp -d)
     mkdir -p "$app_home/mods"
     cp -R herdr-app/mods/panel-fork "$app_home/mods/panel-fork"
+    cp -R herdr-app/mods/panel-fork-now "$app_home/mods/panel-fork-now"
     HERDR_APP_HOME="$app_home" herdr-app check "$app_home/mods/panel-fork"
+    HERDR_APP_HOME="$app_home" herdr-app check "$app_home/mods/panel-fork-now"
     rm -r "$app_home"
 fi
 
