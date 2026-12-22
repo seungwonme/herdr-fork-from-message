@@ -15,6 +15,7 @@ import time
 from typing import Any, Mapping, Sequence
 import uuid
 
+import codex_cwd
 from agent_contracts import AGENTS, ENVIRONMENT_KEYS, PI_FAMILY, UNAVAILABLE, ContractError, fork_launch, safe_launch_flags
 from cursor_store import cursor_fork
 from harness_identity import ForegroundNotReady, candidate_diagnostics, entrypoint_argv, process_product, select_process, session_id, session_reference
@@ -178,6 +179,8 @@ class ForkWorkflow:
             reference = self._native_reference(pane, agent)
         if self.mode == "message" and agent not in ("claude", "codex"):
             raise ForkError("Earlier-message picker supports Claude and Codex only")
+        if agent == "codex" and self.mode == "read-only":
+            cwd = self._codex_dir(entrypoint_argv(process), cwd, reference)
         mcp = self._codex_mcp(process["argv"], cwd) if agent == "codex" and self.mode == "read-only" else []
         environment = {**self.env, **(owner.get("environment", {}) if owner else {})}
         if owner:
@@ -193,6 +196,8 @@ class ForkWorkflow:
         launch_argv = (*launch.argv, "--session-id", expected_child_id) if expected_child_id else launch.argv
         if agent in ("pi", "omo"):
             launch_argv = (*launch_argv, "--extension", str(ROOT / "scripts/runtime_bridge.ts"))
+        if agent == "codex" and self.mode == "read-only":
+            launch_argv = (*launch_argv, "--cd", cwd)  # the folder the MCP servers were listed in
         if owner:
             # The new interactive shell has its own startup environment. Remove
             # absent owner roots explicitly before exec, not with empty variables.
@@ -305,6 +310,20 @@ class ForkWorkflow:
         return ForkResult("awaiting_selection", source["pane_id"], None, target["pane_id"], None,
                           self.destination, target["workspace_id"], target["tab_id"], cwd, "codex",
                           "native permissions; choose the source conversation in Codex's fork picker")
+
+    def _codex_dir(self, argv: list[str], cwd: str, reference: str) -> str:
+        """The one folder of a read-only Codex fork: the source's `--cd`, else its folder. The conversation must have been recorded
+        there, or the servers listed for that folder could differ from what the child (told `--cd`) loads."""
+        home = Path(self.env.get("CODEX_HOME", "").strip() or Path.home() / ".codex")
+        rollouts = sorted((home / "sessions").glob(f"*/*/*/rollout-*{native_id(reference)}*.jsonl"))
+        try:
+            directory = codex_cwd.effective_dir(argv, cwd)
+            if len(rollouts) != 1:
+                raise codex_cwd.CwdError("The source conversation's file was not found exactly once, so its recorded folder cannot be checked")
+            codex_cwd.require_same_dir(directory, rollouts[0])
+        except codex_cwd.CwdError as exc:
+            raise ForkError(f"{exc}; refusing read-only mode") from exc
+        return directory
 
     def _codex_mcp(self, argv: list[str], cwd: str) -> list[tuple[str, str]]:
         """The MCP servers a read-only fork must disable. Asked in the source's folder with the plugin's environment: a project's

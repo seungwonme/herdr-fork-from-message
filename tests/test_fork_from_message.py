@@ -180,12 +180,12 @@ class ContractTests(unittest.TestCase):
 
 
 class WorkflowTests(unittest.TestCase):
-    def workflow(self, client, **options):
+    def workflow(self, client, env=None, **options):
         uuid_patch = patch.object(module.uuid, "uuid4", return_value=module.uuid.UUID(CHILD))
         uuid_patch.start()
         self.addCleanup(uuid_patch.stop)
         return module.ForkWorkflow(client, {"focused_pane_id": "w:p1", "workspace_id": "w"},
-                                   {"HERDR_SOCKET_PATH": "/socket", "HERDR_PLUGIN_STATE_DIR": "/state"}, **options)
+                                   {"HERDR_SOCKET_PATH": "/socket", "HERDR_PLUGIN_STATE_DIR": "/state", **(env or {})}, **options)
 
     def test_default_panel_fork_is_right_unrestricted_and_never_inputs_parent(self):
         with tempfile.TemporaryDirectory() as cwd:
@@ -277,7 +277,8 @@ class WorkflowTests(unittest.TestCase):
             self.assertIn("--append-system-prompt", client.child_argv)
 
     def test_read_only_codex_lists_mcp_servers_from_the_source_folder(self):
-        with tempfile.TemporaryDirectory() as cwd:
+        with tempfile.TemporaryDirectory() as cwd, tempfile.TemporaryDirectory() as home:
+            self.codex_rollout(home, cwd)
             (Path(cwd) / ".codex").mkdir()
             (Path(cwd) / ".codex" / "config.toml").write_text('[mcp_servers.projsrv]\ncommand = "x"\n', encoding="utf-8")
             asked = []
@@ -292,7 +293,7 @@ class WorkflowTests(unittest.TestCase):
 
             client = FakeClient(cwd, "codex")
             with patch.object(module.subprocess, "run", side_effect=codex_list):
-                self.workflow(client, mode="read-only").execute()
+                self.workflow(client, env={"CODEX_HOME": home}, mode="read-only").execute()
         self.assertEqual(asked[0]["cwd"], cwd)
         self.assertEqual(asked[0]["env"]["HERDR_SOCKET_PATH"], "/socket")
         joined = " ".join(client.child_argv)
@@ -301,12 +302,62 @@ class WorkflowTests(unittest.TestCase):
 
     def test_read_only_codex_refuses_an_unreadable_mcp_entry(self):
         for output in ('[{"junk": 1}]', '["x"]', '[{"name": "x", "transport": {}}]', '[{"name": "x", "transport": {"type": "stdio"}}, null]', "{}", "no"):
-            with self.subTest(output=output), tempfile.TemporaryDirectory() as cwd:
+            with self.subTest(output=output), tempfile.TemporaryDirectory() as cwd, tempfile.TemporaryDirectory() as home:
+                self.codex_rollout(home, cwd)
                 client = FakeClient(cwd, "codex")
                 done = subprocess.CompletedProcess([], 0, stdout=output)
-                with patch.object(module.subprocess, "run", return_value=done):
+                with patch.object(module.subprocess, "run", return_value=done) as run:
+                    with self.assertRaisesRegex(module.ForkError, "Cannot enumerate configured Codex MCP servers"):
+                        self.workflow(client, env={"CODEX_HOME": home}, mode="read-only").execute()
+                run.assert_called_once()
+                self.assertFalse(any(c[:2] == ("pane", "split") for c in client.calls))
+
+    def codex_rollout(self, home, folder, *, meta=None):
+        path = Path(home) / "sessions" / "2026" / "12" / "22"
+        path.mkdir(parents=True)
+        entries = [{"type": "session_meta", "payload": {"id": SOURCE, "cwd": meta or folder}},
+                   {"type": "turn_context", "payload": {"cwd": folder, "approval_policy": "never"}}]
+        (path / f"rollout-2026-12-22T10-00-00-{SOURCE}.jsonl").write_text("".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8")
+
+    def read_only_codex(self, client, home, argv=None):
+        client.argv = argv or ["codex", "--model", "chosen-model"]
+        done = subprocess.CompletedProcess([], 0, stdout="[]")
+        with patch.object(module.subprocess, "run", return_value=done) as run:
+            self.workflow(client, env={"CODEX_HOME": home}, mode="read-only").execute()
+        return run
+
+    def test_read_only_codex_pins_the_folder_it_listed_servers_in(self):
+        with tempfile.TemporaryDirectory() as cwd, tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as launch:
+            self.codex_rollout(home, launch)
+            client = FakeClient(cwd, "codex")
+            run = self.read_only_codex(client, home, ["codex", "--cd", launch, "--model", "chosen-model"])
+        self.assertEqual(run.call_args.kwargs["cwd"], launch)  # --cd, not the pane's folder
+        self.assertEqual(client.child_argv[-2:], ["--cd", launch])
+        split = next(c for c in client.calls if c[:2] == ("pane", "split"))
+        self.assertEqual(split[split.index("--cwd") + 1] if "--cwd" in split else None, launch)
+
+    def test_read_only_codex_without_cd_passes_the_pane_folder(self):
+        with tempfile.TemporaryDirectory() as cwd, tempfile.TemporaryDirectory() as home:
+            self.codex_rollout(home, cwd)
+            client = FakeClient(cwd, "codex")
+            run = self.read_only_codex(client, home)
+        self.assertEqual(run.call_args.kwargs["cwd"], cwd)
+        self.assertEqual(client.child_argv[-2:], ["--cd", cwd])
+
+    def test_read_only_codex_refuses_a_conversation_recorded_elsewhere_or_unfindable(self):
+        for label in ("recorded elsewhere", "newer turn elsewhere", "no rollout", "relative cd"):
+            with self.subTest(label), tempfile.TemporaryDirectory() as cwd, tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as other:
+                if label == "recorded elsewhere":
+                    self.codex_rollout(home, other)
+                elif label == "newer turn elsewhere":
+                    self.codex_rollout(home, other, meta=cwd)
+                elif label == "relative cd":
+                    self.codex_rollout(home, cwd)
+                client = FakeClient(cwd, "codex")
+                with patch.object(module.subprocess, "run", side_effect=AssertionError("no MCP query before the folder is proven")):
                     with self.assertRaisesRegex(module.ForkError, "refusing read-only mode"):
-                        self.workflow(client, mode="read-only").execute()
+                        client.argv = ["codex", "--cd", "relative/dir"] if label == "relative cd" else ["codex"]
+                        self.workflow(client, env={"CODEX_HOME": home}, mode="read-only").execute()
                 self.assertFalse(any(c[:2] == ("pane", "split") for c in client.calls))
 
     def test_each_destination_and_no_focus(self):
