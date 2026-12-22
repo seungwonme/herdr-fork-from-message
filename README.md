@@ -124,8 +124,12 @@ mode (an old checkout) can never turn a read-only request into a normal fork.
 Read-only is exactly the TUI plugin's `fork_launch(read_only=True)`. Claude Code: `--tools Read,Grep,Glob
 --permission-mode plan --strict-mcp-config --mcp-config {"mcpServers":{}} --settings {"disableAllHooks":true}` plus the
 read-only policy prompt. Codex: `--sandbox read-only --ask-for-approval never`, network, apps, hooks, multi-agent and the
-shell tool off, and every configured MCP server disabled (listed with `codex mcp list --json`, as the TUI plugin does;
-when that list cannot be read the fork is refused). A read-only fork does not inherit the source's permission mode, so
+shell tool off, and every configured MCP server disabled (listed with `codex mcp list --json`, as the TUI plugin does,
+in the source's folder and with the fork's environment, because a trusted project's `.codex/config.toml` adds servers;
+when that list cannot be read, or an entry has no readable name and transport, the fork is refused). The read-only fork works in one
+folder: the source's `--cd` if it had one (a relative `--cd` is refused), else its process folder. The MCP list is asked there, the child
+is started there and told `--cd` that folder, and the conversation's recorded folder (newest `turn_context`, else the session header)
+must be the same folder or the fork is refused. The TUI plugin's read-only Codex fork does the same, finding the conversation file in `CODEX_HOME`. A read-only fork does not inherit the source's permission mode, so
 a bypass source never reaches it and an unreadable recorded mode cannot block it. The mod also refuses to start a read-only
 plan whose command lacks the restrictions. Grok, Cursor Agent and Antigravity are refused, as in the TUI plugin
 (`Read-only mode is not supported ...: native guard support has not been verified`), before any chat copy or conversation branch is made.
